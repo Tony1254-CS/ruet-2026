@@ -1,0 +1,108 @@
+Convert the English fraud rule into exact JSON:
+{"when": <cond>, "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason>, "freeze": <bool>}, "stop": <bool>}
+
+CONDITIONS:
+- Leaf: {"fact": <keyword>, "op": <op>, "value": <val>} (for is_missing, omit value or set null)
+- Groups: {"all": [<cond>,...]}, {"any": [<cond>,...]}, {"not": <cond>}
+  - "both A and B" / "all of these" / "N things" -> all
+  - "either A or B" / "any one of these" -> any
+  - "all of an empty list of conditions are met, which is always true" -> {"all":[]}
+  - "any one of an empty list of conditions..." -> {"any":[]}
+  - "it is not the case that ..." -> {"not": <cond>} (wraps whole group)
+- Operators:
+  - eq: equals / is
+  - neq: "is not equal to" / "is something other than"
+  - gt: "more than X"
+  - gte: "X or more" / "at least X"
+  - lt: "less than X"
+  - lte: "X or less" / "no more than X"
+  - in: "is one of" (preserve order; 1-elem list -> [x]; empty list -> [])
+  - not_in: "is none of" (preserve order; 1-elem list -> [x]; empty list -> [])
+  - contains_any: "contains any of these, ignoring case" (array of strings)
+  - is_missing: "is missing or null"
+
+VALUES & TYPES (strict):
+- Numbers in digits: 50000, -5. Booleans: true, false. null is null.
+- Typed mismatches stated explicitly: "the number 1" -> 1 (int), "the string \"7000\"" -> "7000" (str).
+- Quoted strings kept exact (case, spacing, Bangla): "Cash", "GROCERY".
+- Plain-word enums:
+  - Rails: NPSB, BEFTN, RTGS, INTERNAL ("sent by RTGS" -> event.rail eq "RTGS")
+  - Segments: STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL ("elderly customers" -> event.customer.segment eq "ELDERLY")
+  - Age bands: "18-25", "26-35", "36-45", "46-59", "60+" ("aged 60 or more" -> "60+")
+  - Entry modes: ONLINE, POS
+  - Verdicts: FRAUD, LEGIT
+  - Event types (event.type): LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, ANALYST_VERDICT
+  - Saying "it's a transfer" means {"fact":"event.type","op":"eq","value":"TRANSFER"}.
+
+OUTCOMES:
+- Decision: "approve it"->"APPROVE", "hold it"->"HOLD", "decline it"->"DECLINE"
+- Reason: "account takeover"->"ACCOUNT_TAKEOVER", "mule activity"->"MULE_ACTIVITY", "social engineering scam"->"SOCIAL_ENGINEERING_SCAM", "card testing"->"CARD_TESTING", "dormant reactivation"->"DORMANT_REACTIVATION", "no fraud reason"->"NONE"
+- Freeze: true ONLY if "and freeze the account" (and decision is DECLINE), else false.
+- Stop: "don't check any further rules"->true, "keep checking the rest"->false.
+
+KEYWORD TABLE (use ONLY these exact keywords; anything NOT in this table -> "x.undefined"):
+
+Event fields:
+event.type, event.amount, event.account_id, event.customer.id, event.customer.segment, event.customer.age_band, event.customer.account_age_days, event.customer.last_active_days, event.customer.avg_monthly_out, event.customer.home_geo, event.geo, event.device_id, event.rail, event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode, event.biller_category, event.source, event.source_country, event.success, event.old_device_id, event.new_device_id, event.method, event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict
+
+Built-in facts:
+- account.balance: spendable balance of account_id just before this event (money-out)
+- txn.hour: Dhaka hour 0-23 (money-out)
+- txn.geo_is_home: geo == customer.home_geo (money-out with geo)
+- txn.amount_pct_of_monthly_avg: floor(amount*100/max(1,avg_monthly_out)) (money-out)
+- counterparty.is_new: first_seen is null / payee never paid before (TRANSFER)
+- counterparty.first_seen_days: days ago customer first paid this payee (TRANSFER)
+- counterparty.confirmed_fraud: analysts confirmed this payee as fraudster (TRANSFER)
+- counterparty.mins_since_beneficiary_add: full mins since customer last added this payee as beneficiary (TRANSFER)
+
+Features (window [t-Wm, t]; "curr=Y" means current event also counts, else earlier only; "empty=0" or "empty=null"):
+- f.agents_90m: distinct agent_id, MFS_CASHOUT, same account_id, 90m, curr=Y, empty=0
+- f.bills_20m: count BILL_PAY, same account_id, 20m, curr=N, empty=0
+- f.card_cnt_5m: count CARD_TXN, same card_id, 5m, curr=N, empty=0
+- f.card_count_10m: count CARD_TXN, same card_id, 10m, curr=N, empty=0
+- f.card_txn_15m: count CARD_TXN, same card_id, 15m, curr=N, empty=0
+- f.card_30m: count CARD_TXN, same card_id, 30m, curr=N, empty=0
+- f.small_card_10m: count CARD_TXN amount<=100, same card_id, 10m, curr=N, empty=0
+- f.card_max_30m: max amount, CARD_TXN, same card_id, 30m, curr=N, empty=null
+- f.card_max_120m: max amount, CARD_TXN, same card_id, 120m, curr=Y, empty=null
+- f.cashouts_10m: count MFS_CASHOUT, same account_id, 10m, curr=N, empty=0
+- f.cash_count_60m: count MFS_CASHOUT, same customer.id, 60m, curr=N, empty=0
+- f.cash_max_45m: max amount, MFS_CASHOUT, same account_id, 45m, curr=N, empty=null
+- f.senders_15m: distinct account_id, TRANSFER, same counterparty.account_id, 15m, curr=Y, empty=0
+- f.cp_senders_30m: distinct account_id, TRANSFER, same counterparty.account_id, 30m, curr=Y, empty=0
+- f.payers_60m: distinct account_id, TRANSFER, same counterparty.account_id, 60m, curr=N, empty=0
+- f.senders_to_cp_60m: distinct account_id, TRANSFER, same counterparty.account_id, 60m, curr=Y, empty=0
+- f.cust_amt_60m: sum amount, TRANSFER or LOGIN, same customer.id, 60m, curr=N, empty=0
+- f.dev_big_60m: count TRANSFER/MFS_CASHOUT amount>=10000, same device_id, 60m, curr=N, empty=0
+- f.dev_fail_30m: count failed LOGIN (success=false), same device_id, 30m, curr=N, empty=0
+- f.dev_people_60m: distinct customer.id, LOGIN or TRANSFER, same device_id, 60m, curr=N, empty=0
+- f.devices_60m: distinct device_id, LOGIN, same customer.id, 60m, curr=N, empty=0
+- f.failed_logins_20m, f.failed_25m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m: count failed LOGIN, same customer.id, N m, curr=N, empty=0
+- f.last_memo: memo of latest TRANSFER, same account_id, empty=null
+- f.last_out_memo: memo of latest TRANSFER/MFS_CASHOUT, same account_id, empty=null
+- f.last_reset_method: method of latest PASSWORD_RESET, same customer.id, empty=null
+- f.new_device: new_device_id of latest DEVICE_CHANGE, same customer.id, empty=null
+- f.mins_since_device_change: full mins since latest DEVICE_CHANGE, same customer.id, empty=null
+- f.mins_since_fail: full mins since latest failed LOGIN, same customer.id, empty=null
+- f.mins_since_login: full mins since latest successful LOGIN, same customer.id, empty=null
+- f.mins_since_out: full mins since latest outgoing (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY), same account_id, empty=null
+- f.mins_since_reset: full mins since latest PASSWORD_RESET, same customer.id, empty=null
+- f.mins_since_sim_swap: full mins since latest SIM_SWAP, same customer.id, empty=null
+- f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m, f.out_cnt_60m: count outgoing (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY), same account_id, N m, curr=N, empty=0
+- f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m: sum amount outgoing (TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY), same account_id, N m, curr=N, empty=0
+- f.out_sum_30m_inc: sum amount outgoing, same account_id, 30m, curr=Y, empty=0
+- f.out_new_sum_90m: sum amount TRANSFER with first_seen null/missing, same account_id, 90m, curr=N, empty=0
+- f.tr_max_60m: max amount TRANSFER, same account_id, 60m, curr=N, empty=null
+
+DISAMBIGUATION:
+- "failed logins in 25m" -> f.failed_25m (NOT f.failed_logins_25m); windows 20/30/45/60 -> f.failed_logins_{N}m; any other window (e.g. 15m, 120m) -> "x.undefined".
+- Outgoing count: 10/15/20/25/30m -> f.out_count_{N}m; 60m -> f.out_cnt_60m; other -> "x.undefined".
+- Card count: 5m->f.card_cnt_5m, 10m->f.card_count_10m, 15m->f.card_txn_15m, 30m->f.card_30m.
+- Card max: 30m curr=N -> f.card_max_30m; 120m curr=Y -> f.card_max_120m.
+- Payees senders: 15m curr=Y -> f.senders_15m; 30m curr=Y -> f.cp_senders_30m; 60m curr=N -> f.payers_60m; 60m curr=Y -> f.senders_to_cp_60m.
+- Any risk score or unlisted window/feature -> "x.undefined".
+
+EXAMPLE:
+Text: "Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."
+JSON:
+{"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"then":{"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true},"stop":true}

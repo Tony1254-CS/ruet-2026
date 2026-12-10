@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -11,16 +12,39 @@ from fastapi.responses import JSONResponse
 
 load_dotenv()
 
+from app.compiler import RuleCompiler  # noqa: E402
+from app.session import SessionManager  # noqa: E402
+from app.validate import ValidationError, validate_event  # noqa: E402
+
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 logger = logging.getLogger("nightwatch")
 
+compiler = RuleCompiler()
+session_manager = SessionManager(compile_fn=compiler.compile_ruleset)
+
+
+async def _cleanup_loop() -> None:
+    while True:
+        await asyncio.sleep(600)
+        try:
+            removed = session_manager.cleanup_idle(6 * 3600)
+            if removed:
+                logger.info("Evicted %d idle sessions", removed)
+        except Exception as exc:
+            logger.warning("Cleanup loop error: %s", exc)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
+    task = asyncio.create_task(_cleanup_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await compiler.llm.aclose()
 
 
 app = FastAPI(title="Night Watch", version="1.0.0", lifespan=lifespan)
@@ -46,7 +70,15 @@ async def decide(request: Request) -> JSONResponse:
     if not isinstance(payload, dict):
         return JSONResponse(status_code=400, content={"error": "MALFORMED_JSON"})
 
-    return JSONResponse(
-        status_code=200,
-        content={"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []},
-    )
+    try:
+        validate_event(payload, session_manager.get_session_accounts)
+        status, body = await session_manager.handle_event(payload)
+        return JSONResponse(status_code=status, content=body)
+    except ValidationError as exc:
+        return JSONResponse(status_code=exc.status, content={"error": exc.code})
+    except asyncio.TimeoutError:
+        logger.error("Timeout waiting for seq=%s in session=%s", payload.get("seq"), payload.get("session_id"))
+        return JSONResponse(status_code=504, content={"error": "TIMEOUT"})
+    except Exception as exc:
+        logger.exception("Unexpected error in /decide: %s", exc)
+        return JSONResponse(status_code=500, content={"error": "INTERNAL_ERROR"})
