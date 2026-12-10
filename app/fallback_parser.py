@@ -210,6 +210,10 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
     if "aged 60 or more" in low:
         return {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}
 
+    if "age band" in low:
+        op, val = _extract_op_val(clause, quotes)
+        return {"fact": "event.customer.age_band", "op": op, "value": val}
+
     for seg_phrase, seg_val in (
         ("elderly customer", "ELDERLY"),
         ("student customer", "STUDENT"),
@@ -229,17 +233,16 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.customer.account_age_days", "op": op, "value": val}
 
+    if "at the customer's home geo" in low or "is the customer's home geo" in low:
+        op, val = _extract_op_val(clause, quotes, default_bool=True)
+        return {"fact": "txn.geo_is_home", "op": op, "value": val}
+
     if "home geo" in low and "transfer's geo" not in low and "event's geo" not in low:
-        if "is the customer's home geo" in low:
-            return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.customer.home_geo", "op": op, "value": val}
 
     if "usual" in low and ("city" in low or "district" in low) and "outside" in low:
         return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
-
-    if "transfer's geo is the customer's home geo" in low:
-        return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
 
     if "event's geo" in low or "event geo" in low:
         op, val = _extract_op_val(clause, quotes)
@@ -335,7 +338,9 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "counterparty.mins_since_beneficiary_add", "op": op, "value": val}
 
-    if "distinct accounts" in low and ("payee" in low or "transferred to" in low or "transfers to" in low):
+    if ("distinct accounts" in low or "distinct sender accounts" in low) and (
+        "payee" in low or "transferred to" in low or "transfers to" in low
+    ):
         m_win = re.search(r"in the (\d+) minutes", low)
         w = int(m_win.group(1)) if m_win else 0
         inc = "including this" in low or "this one also counts" in low
@@ -454,6 +459,13 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "f.agents_90m", "op": op, "value": val}
 
+    if "agent" in low:
+        op, val = _extract_op_val(clause, quotes)
+        leaf = {"fact": "event.agent_id", "op": op, "value": val}
+        if "mfs cash-out" in low:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "MFS_CASHOUT"}, leaf]}
+        return leaf
+
     if "mfs cash-out" in low:
         m_win = re.search(r"in the (\d+) minutes", low)
         w = int(m_win.group(1)) if m_win else 0
@@ -508,8 +520,13 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         ("card id", "event.card_id"),
         ("agent id", "event.agent_id"),
         ("device id", "event.device_id"),
+        ("on device", "event.device_id"),
         ("source country", "event.source_country"),
+        ("incoming remittance from", "event.source_country"),
+        ("remittance from", "event.source_country"),
         ("salary source", "event.source"),
+        ("salary payer", "event.source"),
+        ("who paid the salary", "event.source"),
         ("verdict", "event.verdict"),
         ("login succeeded", "event.success"),
         ("login worked", "event.success"),
@@ -518,7 +535,14 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
     ):
         if phrase in low:
             op, val = _extract_op_val(clause, quotes)
-            return {"fact": fkw, "op": op, "value": val}
+            leaf = {"fact": fkw, "op": op, "value": val}
+            if "salary credit" in low:
+                return {"all": [{"fact": "event.type", "op": "eq", "value": "SALARY_CREDIT"}, leaf]}
+            if "incoming remittance" in low:
+                return {"all": [{"fact": "event.type", "op": "eq", "value": "REMITTANCE_IN"}, leaf]}
+            if "this is a transfer" in low or "it is a transfer" in low or "it's a transfer" in low:
+                return {"all": [{"fact": "event.type", "op": "eq", "value": "TRANSFER"}, leaf]}
+            return leaf
 
     # --- Generic amount ---
     if "amount" in low:
@@ -531,6 +555,7 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
 def _protect_non_splitting_phrases(s: str) -> str:
     p = s
     p = re.sub(r"\bmissing or null\b", "missing_OR_null", p, flags=re.I)
+    p = re.sub(r"\bcity or district\b", "city_OR_district", p, flags=re.I)
     p = re.sub(r" or more\b", "_OR_more", p, flags=re.I)
     p = re.sub(r" or less\b", "_OR_less", p, flags=re.I)
     p = re.sub(r"\btransfers? or logins?\b", "transfers_OR_logins", p, flags=re.I)
@@ -557,6 +582,7 @@ def _protect_non_splitting_phrases(s: str) -> str:
 def _restore_phrases(s: str) -> str:
     return (
         s.replace("missing_OR_null", "missing or null")
+        .replace("city_OR_district", "city or district")
         .replace("_OR_more", " or more")
         .replace("_OR_less", " or less")
         .replace("transfers_OR_logins", "transfers or logins")

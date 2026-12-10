@@ -114,7 +114,7 @@ class SessionManager:
 
     async def _on_gap_timeout(self, sess: Session) -> None:
         sess.gap_timer = None
-        if not sess.pending:
+        if sess.draining or not sess.pending:
             return
         if sess.next_seq in sess.pending:
             await self._drain(sess)
@@ -218,7 +218,7 @@ class SessionManager:
         if seq in sess.pending:
             pend = sess.pending[seq]
             if pend.fp == fp:
-                return await asyncio.wait_for(asyncio.shield(pend.future), timeout=6.8)
+                return await asyncio.wait_for(asyncio.shield(pend.future), timeout=7.3)
             raise ValidationError(409, "PAYLOAD_MISMATCH")
 
         if seq in sess.given_up or seq < sess.next_seq:
@@ -242,7 +242,7 @@ class SessionManager:
         )
 
         asyncio.create_task(self._drain(sess))
-        return await asyncio.wait_for(asyncio.shield(fut), timeout=6.8)
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=7.3)
 
     def cleanup_idle(self, max_idle_seconds: float = 6 * 3600) -> int:
         now = time.monotonic()

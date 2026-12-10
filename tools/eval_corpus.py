@@ -71,14 +71,22 @@ def eval_sig(rule: dict[str, Any]) -> str:
     return semantic_signature(norm)
 
 
-async def run_corpus(model_override: str | None, batch_size: int, pace_s: float, primary_only: bool) -> int:
+async def run_corpus(
+    model_override: str | None,
+    batch_size: int,
+    pace_s: float,
+    primary_only: bool,
+    corpus_file: str = "tests/corpus.json",
+) -> int:
     if model_override:
         os.environ["LLM_MODEL"] = model_override
     if primary_only:
         os.environ["LLM_FALLBACK_MODELS"] = ""
     llm = LLMClient()
     compiler = RuleCompiler(llm=llm)
-    corpus_path = ROOT / "tests" / "corpus.json"
+    corpus_path = Path(corpus_file)
+    if not corpus_path.is_absolute():
+        corpus_path = ROOT / corpus_path
     items = [x for x in json.loads(corpus_path.read_text(encoding="utf-8")) if not x["expected"].get("skip_check")]
 
     matched = 0
@@ -157,5 +165,6 @@ if __name__ == "__main__":
     p.add_argument("--batch", type=int, default=3)
     p.add_argument("--pace", type=float, default=24.0)
     p.add_argument("--primary-only", action="store_true")
+    p.add_argument("--corpus", default="tests/corpus.json")
     args = p.parse_args()
-    raise SystemExit(asyncio.run(run_corpus(args.model, args.batch, args.pace, args.primary_only)))
+    raise SystemExit(asyncio.run(run_corpus(args.model, args.batch, args.pace, args.primary_only, args.corpus)))

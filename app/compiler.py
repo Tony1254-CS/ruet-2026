@@ -5,13 +5,15 @@ import difflib
 import json
 import logging
 import os
+import re
 import tempfile
 import time
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
-from app.fallback_parser import compile_rule_deterministic
+from app.fallback_parser import _extract_outcome, compile_rule_deterministic
 from app.features import ALL_KEYWORDS
 from app.llm import LLMClient
 
@@ -71,6 +73,16 @@ EXACT_FACT_ALIASES: dict[str, str] = {
     "f.out_cnt_20m": "f.out_count_20m",
     "f.out_cnt_25m": "f.out_count_25m",
     "f.out_cnt_30m": "f.out_count_30m",
+    "f.out_10m": "f.out_count_10m",
+    "f.out_15m": "f.out_count_15m",
+    "f.out_20m": "f.out_count_20m",
+    "f.out_25m": "f.out_count_25m",
+    "f.out_30m": "f.out_count_30m",
+    "f.out_txns_10m": "f.out_count_10m",
+    "f.out_txns_15m": "f.out_count_15m",
+    "f.out_txns_20m": "f.out_count_20m",
+    "f.out_txns_25m": "f.out_count_25m",
+    "f.out_txns_30m": "f.out_count_30m",
     "f.cp_senders_15m": "f.senders_15m",
     "f.senders_to_cp_15m": "f.senders_15m",
     "f.payers_15m": "f.senders_15m",
@@ -78,7 +90,132 @@ EXACT_FACT_ALIASES: dict[str, str] = {
     "f.senders_to_cp_30m": "f.cp_senders_30m",
     "f.payers_30m": "f.cp_senders_30m",
     "f.cp_senders_60m": "f.senders_to_cp_60m",
+    "f.senders_60m": "f.senders_to_cp_60m",
+    "f.senders_to_cp_60m_inc": "f.senders_to_cp_60m",
+    # Bare event field aliases (missing "event." prefix)
+    "type": "event.type",
+    "amount": "event.amount",
+    "account_id": "event.account_id",
+    "customer.id": "event.customer.id",
+    "customer.segment": "event.customer.segment",
+    "customer.age_band": "event.customer.age_band",
+    "customer.account_age_days": "event.customer.account_age_days",
+    "customer.last_active_days": "event.customer.last_active_days",
+    "customer.avg_monthly_out": "event.customer.avg_monthly_out",
+    "customer.home_geo": "event.customer.home_geo",
+    "geo": "event.geo",
+    "device_id": "event.device_id",
+    "rail": "event.rail",
+    "memo": "event.memo",
+    "counterparty.account_id": "event.counterparty.account_id",
+    "counterparty.bank": "event.counterparty.bank",
+    "counterparty.name": "event.counterparty.name",
+    "counterparty.first_seen": "event.counterparty.first_seen",
+    "agent_id": "event.agent_id",
+    "card_id": "event.card_id",
+    "merchant.id": "event.merchant.id",
+    "merchant.category": "event.merchant.category",
+    "merchant.country": "event.merchant.country",
+    "entry_mode": "event.entry_mode",
+    "biller_category": "event.biller_category",
+    "source": "event.source",
+    "source_country": "event.source_country",
+    "success": "event.success",
+    "old_device_id": "event.old_device_id",
+    "new_device_id": "event.new_device_id",
+    "method": "event.method",
+    "beneficiary.account_id": "event.beneficiary.account_id",
+    "beneficiary.bank": "event.beneficiary.bank",
+    "beneficiary.name": "event.beneficiary.name",
+    "ref_seq": "event.ref_seq",
+    "verdict": "event.verdict",
 }
+
+_NON_ENUM_STRING_FACTS = {
+    "event.memo",
+    "f.last_memo",
+    "f.last_out_memo",
+    "event.geo",
+    "event.customer.home_geo",
+    "event.counterparty.bank",
+    "event.counterparty.name",
+    "event.merchant.category",
+    "event.merchant.country",
+    "event.biller_category",
+    "event.method",
+    "f.last_reset_method",
+    "event.source",
+    "event.source_country",
+}
+
+
+def _iter_leaves(cond: dict[str, Any]):
+    if "all" in cond:
+        for c in cond["all"]:
+            yield from _iter_leaves(c)
+    elif "any" in cond:
+        for c in cond["any"]:
+            yield from _iter_leaves(c)
+    elif "not" in cond:
+        yield from _iter_leaves(cond["not"])
+    else:
+        yield cond
+
+
+def _verify_and_heal_rule(compiled: dict[str, Any], rule_text: str) -> dict[str, Any]:
+    # 1. Deterministic section 1.7 outcome lock
+    outcome = _extract_outcome(rule_text)
+    if outcome is not None:
+        dec, reas, frz, stp = outcome
+        cur_then = compiled["then"]
+        if (
+            cur_then["decision"] != dec
+            or cur_then["reason"] != reas
+            or cur_then["freeze"] != frz
+            or compiled["stop"] != stp
+        ):
+            logger.warning(
+                "Healed outcome mismatch on %s: LLM=(%s,%s,%s,%s) -> exact=(%s,%s,%s,%s)",
+                compiled.get("id"),
+                cur_then["decision"],
+                cur_then["reason"],
+                cur_then["freeze"],
+                compiled["stop"],
+                dec,
+                reas,
+                frz,
+                stp,
+            )
+            compiled["then"] = {"decision": dec, "reason": reas, "freeze": frz}
+            compiled["stop"] = stp
+
+        # 2. Numeric & quoted string literal fidelity check (only on complete §1.7 rules)
+        quoted_strs = re.findall(r'"([^"]*)"', rule_text)
+        quoted_norm = [unicodedata.normalize("NFC", q).lower() for q in quoted_strs]
+        for leaf in _iter_leaves(compiled["when"]):
+            fact = leaf["fact"]
+            op = leaf["op"]
+            val = leaf.get("value")
+
+            if op in ("gt", "gte", "lt", "lte", "eq", "neq") and type(val) is int:
+                if not re.search(rf"(?<![0-9-]){re.escape(str(val))}(?![0-9])", rule_text):
+                    raise ValueError(f"Hallucinated integer literal {val} not found in rule text")
+
+            if quoted_strs:
+                if op == "contains_any" and isinstance(val, list):
+                    for item in val:
+                        if not isinstance(item, str) or item == "":
+                            continue
+                        norm_item = unicodedata.normalize("NFC", item).lower()
+                        if item not in rule_text and norm_item not in quoted_norm:
+                            raise ValueError(f"Hallucinated contains_any string {item!r} not found in rule text")
+                elif op in ("eq", "neq", "in", "not_in") and fact in _NON_ENUM_STRING_FACTS:
+                    items = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
+                    for item in items:
+                        if isinstance(item, str) and item not in rule_text:
+                            raise ValueError(f"Corrupted quoted string {item!r} for {fact} not found in rule text")
+
+    return compiled
 
 
 def _is_allowed_fact(fact: str) -> bool:
@@ -115,6 +252,8 @@ def _normalise_condition(cond: Any, depth: int = 0) -> dict[str, Any]:
 
     fact = EXACT_FACT_ALIASES.get(fact, fact)
     if not _is_allowed_fact(fact):
+        if fact != "x.undefined":
+            logger.info("Unlisted fact %r mapped to x.undefined", fact)
         fact = "x.undefined"
 
     leaf: dict[str, Any] = {"fact": fact, "op": op}
@@ -276,7 +415,7 @@ class RuleCompiler:
         for r in rules:
             lines.append(f'<RULE id="{r["id"]}">{r["text"]}</RULE>')
         user_msg = "\n".join(lines)
-        max_tokens = 700 + 400 * len(rules)
+        max_tokens = 1200 + 600 * len(rules)
 
         res = await self.llm.complete_json(
             SYSTEM_PROMPT,
@@ -307,9 +446,10 @@ class RuleCompiler:
                     rid = rules[0]["id"]
             if rid in meta_by_id:
                 try:
-                    by_id[rid] = normalise_compiled_rule(item, meta_by_id[rid])
+                    norm_rule = normalise_compiled_rule(item, meta_by_id[rid])
+                    by_id[rid] = _verify_and_heal_rule(norm_rule, meta_by_id[rid]["text"])
                 except Exception as exc:
-                    logger.warning("Failed normalising rule %s in batch: %s", rid, exc)
+                    logger.warning("Failed normalising/verifying rule %s in batch: %s", rid, exc)
         return by_id, res.prompt_tokens, res.model, res.latency_ms
 
     async def _single_compile_attempt(
@@ -408,7 +548,7 @@ class RuleCompiler:
         if not rules:
             return []
 
-        deadline = time.monotonic() + 5.8
+        deadline = time.monotonic() + 6.4
         results_by_idx: dict[int, dict[str, Any]] = {}
         wait_inflight: list[tuple[int, dict[str, Any], asyncio.Future[dict[str, Any]]]] = []
         to_batch: list[tuple[int, dict[str, Any]]] = []

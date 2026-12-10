@@ -39,6 +39,10 @@ def _parse_reset_seconds(raw: Optional[str]) -> float:
     return total if total > 0 else 5.0
 
 
+def _is_emergency_model(model: str) -> bool:
+    return "20b" in model.lower()
+
+
 @dataclass
 class BucketState:
     remaining_tokens: Optional[int] = None
@@ -149,6 +153,7 @@ class LLMClient:
         user_prompt: str,
         timeout_s: float,
         max_tokens: int,
+        use_json_format: bool = True,
     ) -> tuple[str, int, httpx.Headers]:
         client = self._get_client()
         url = f"{self.base_url}/chat/completions"
@@ -160,8 +165,9 @@ class LLMClient:
             ],
             "temperature": 0,
             "max_completion_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
         }
+        if use_json_format:
+            body["response_format"] = {"type": "json_object"}
         if "gpt-oss" in model:
             body["reasoning_effort"] = "low"
         elif "qwen3" in model:
@@ -178,9 +184,21 @@ class LLMClient:
         )
         if resp.status_code == 429:
             raise _RateLimitError(resp.headers)
+        if resp.status_code == 400 and use_json_format:
+            logger.warning("LLM 400 with json_object (%s): %s", model, resp.text[:250])
+            return await self._call_openai_compat(
+                key, model, system_prompt, user_prompt, timeout_s, max_tokens, use_json_format=False
+            )
+        if resp.status_code >= 400:
+            logger.warning("LLM HTTP %d (%s): %s", resp.status_code, model, resp.text[:250])
         resp.raise_for_status()
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
+        if not use_json_format and isinstance(content, str):
+            start = content.find("{")
+            end = content.rfind("}")
+            if start != -1 and end > start:
+                content = content[start : end + 1]
         prompt_tokens = int(data.get("usage", {}).get("prompt_tokens", 0))
         return content, prompt_tokens, resp.headers
 
@@ -230,11 +248,14 @@ class LLMClient:
             raise RuntimeError("No LLM API keys configured")
 
         base_pairs = self._candidate_pairs()
-        if preferred_pair_idx > 0 and len(base_pairs) > 1:
-            shift = preferred_pair_idx % len(base_pairs)
-            base_pairs = base_pairs[shift:] + base_pairs[:shift]
+        primary_pairs = [p for p in base_pairs if not _is_emergency_model(p[1])]
+        emergency_pairs = [p for p in base_pairs if _is_emergency_model(p[1])]
+        if preferred_pair_idx > 0 and len(primary_pairs) > 1:
+            shift = preferred_pair_idx % len(primary_pairs)
+            primary_pairs = primary_pairs[shift:] + primary_pairs[:shift]
+        base_pairs = primary_pairs + emergency_pairs
 
-        est_tokens = 2800 + min(max_tokens, 800)
+        est_tokens = max(1200, (len(system_prompt) + len(user_prompt)) // 4 + min(max_tokens, 600))
         last_err: Optional[Exception] = None
         tried_soft_bypass = False
 
