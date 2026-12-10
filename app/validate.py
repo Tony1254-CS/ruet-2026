@@ -220,11 +220,17 @@ def _validate_config(payload: dict[str, Any]) -> None:
     accounts = _require_key(cfg, "accounts")
     if not isinstance(accounts, list):
         raise ValidationError(400, "INVALID_FIELD")
+    seen_accts: set[str] = set()
+    seen_custs: set[str] = set()
     for acc in accounts:
         if not isinstance(acc, dict):
             raise ValidationError(400, "INVALID_FIELD")
-        _require_str(acc, "account_id", non_empty=True)
-        _require_str(acc, "customer_id", non_empty=True)
+        aid = _require_str(acc, "account_id", non_empty=True)
+        cid = _require_str(acc, "customer_id", non_empty=True)
+        if aid in seen_accts or cid in seen_custs:
+            raise ValidationError(400, "INVALID_FIELD")
+        seen_accts.add(aid)
+        seen_custs.add(cid)
         _require_int(acc, "balance", min_val=0)
     rs = _require_dict(cfg, "rules")
     _validate_ruleset(rs)
@@ -260,9 +266,14 @@ def validate_event(
             raise ValidationError(400, "INVALID_FIELD")
         if event_type == "SESSION_START" and seq != 1:
             known = raw_info.get("known_seqs", set())
-            given_up = raw_info.get("given_up", set())
+            is_given_up_fn = raw_info.get("is_given_up")
+            was_given_up = (
+                bool(is_given_up_fn(seq))
+                if callable(is_given_up_fn)
+                else seq in raw_info.get("given_up", set())
+            )
             next_seq = raw_info.get("next_seq", 1)
-            if seq not in known and seq not in given_up and seq >= next_seq:
+            if seq not in known and not was_given_up and seq >= next_seq:
                 raise ValidationError(400, "INVALID_FIELD")
     else:
         owners = None
@@ -350,8 +361,11 @@ def validate_event(
         if owners is not None and owners.get(acct_id) != payload["customer"]["id"]:
             raise ValidationError(400, "INVALID_FIELD")
         if event_type == "TRANSFER" and payload["rail"] == "INTERNAL":
-            if payload["counterparty"]["account_id"] not in account_set:
+            cp_acct = payload["counterparty"]["account_id"]
+            if cp_acct not in account_set:
                 raise ValidationError(400, "UNKNOWN_ACCOUNT")
+            if cp_acct == acct_id:
+                raise ValidationError(400, "INVALID_FIELD")
 
 
 def _clean_subdict(obj: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:

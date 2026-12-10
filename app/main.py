@@ -25,8 +25,9 @@ logging.basicConfig(
 logger = logging.getLogger("nightwatch")
 
 _DEFAULT_CACHE = Path(os.getenv("RULE_CACHE_PATH", str(Path(tempfile.gettempdir()) / "nightwatch_rule_cache.json")))
+_DEFAULT_SESSION_DB = Path(os.getenv("SESSION_DB_PATH", str(Path(tempfile.gettempdir()) / "nightwatch_sessions.db")))
 compiler = RuleCompiler(cache_path=_DEFAULT_CACHE)
-session_manager = SessionManager(compile_fn=compiler.compile_ruleset)
+session_manager = SessionManager(compile_fn=compiler.compile_ruleset, db_path=_DEFAULT_SESSION_DB)
 
 
 async def _cleanup_loop() -> None:
@@ -47,6 +48,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         task.cancel()
+        session_manager.close()
         await compiler.llm.aclose()
 
 

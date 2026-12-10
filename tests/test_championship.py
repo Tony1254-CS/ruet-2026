@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
 
 from app.compiler import RuleCompiler, _verify_and_heal_rule, normalise_compiled_rule
 from app.evaluator import eval_condition
+from app.fallback_parser import compile_rule_deterministic
 from app.features import compute_needed_facts
 from app.llm import LLMClient, _is_emergency_model
 from app.main import app
+from app.session import SessionManager
 
 
 def _make_base_session_start(
@@ -436,3 +440,228 @@ def test_full_chaos_night_e2e() -> None:
             },
         )
         assert r13.status_code == 200 and r13.json()["decision"] == "ACK"
+
+
+def test_nw01_timed_out_event_never_mutates_ledger(tmp_path: Path) -> None:
+    """NW-01: Events that time out waiting in queue (or compiling) MUST never later mutate balances or rules."""
+
+    async def run() -> None:
+        call_num = 0
+
+        async def compile_fn(rs: dict[str, Any]) -> list[dict[str, Any]]:
+            nonlocal call_num
+            call_num += 1
+            if call_num >= 2:
+                # Simulate slow RULES_UPDATE compilation exceeding request_timeout_s
+                await asyncio.sleep(0.35)
+            return []
+
+        sm = SessionManager(compile_fn=compile_fn, db_path=tmp_path / "nw01.db", request_timeout_s=0.15)
+        try:
+            sid = "S-NW01"
+            await sm.handle_event(_make_base_session_start(sid, [], accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}], gap_ms=50))
+
+            # Fire slow RULES_UPDATE at seq=2 and queued TRANSFER at seq=4 (with seq=3 missing)
+            ru = {
+                "session_id": sid,
+                "seq": 2,
+                "type": "RULES_UPDATE",
+                "ts": "2026-12-10T23:56:00+06:00",
+                "received_at": "2026-12-10T23:56:00+06:00",
+                "rules": {"version": "R-SLOW", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+            }
+            tr4 = _make_transfer(sid, 4, "2026-12-10T23:57:00+06:00", amount=100)
+
+            t_ru = asyncio.create_task(sm.handle_event(ru))
+            await asyncio.sleep(0.02)
+            t_tr = asyncio.create_task(sm.handle_event(tr4))
+
+            # Both should time out at 0.15s
+            for task in (t_tr, t_ru):
+                try:
+                    await task
+                    assert False, "Expected asyncio.TimeoutError"
+                except asyncio.TimeoutError:
+                    pass
+
+            # Even after waiting well past compile + gap window, timed-out transfer MUST NOT debit A-1
+            await asyncio.sleep(0.55)
+            sess = sm.sessions[sid]
+            assert sess.avail["A-1"] == 1000
+            assert 4 not in sess.responses
+            assert 4 not in sess.pending
+        finally:
+            sm.close()
+
+    asyncio.run(run())
+
+
+def test_nw02_huge_sequence_gap_is_o1(tmp_path: Path) -> None:
+    """NW-02: Skipping a 2-billion sequence gap uses O(1) interval storage without DoS."""
+
+    async def run() -> None:
+        async def fast_compile(rs: dict[str, Any]) -> list[dict[str, Any]]:
+            return []
+
+        sm = SessionManager(compile_fn=fast_compile, db_path=tmp_path / "nw02.db")
+        try:
+            sid = "S-NW02"
+            await sm.handle_event(_make_base_session_start(sid, [], gap_ms=50))
+            t0 = time.monotonic()
+            st, body = await sm.handle_event(_make_transfer(sid, 2_000_000_000, "2026-12-10T23:56:00+06:00", amount=100))
+            dt = time.monotonic() - t0
+            assert st == 200 and body["decision"] == "APPROVE"
+            assert dt < 0.8
+            sess = sm.sessions[sid]
+            assert sess.given_up_ranges == [(2, 2_000_000_000)]
+            assert sess.is_given_up(500_000_000) is True
+            assert 500_000_000 in sess.given_up
+
+            # Late arrival inside the skipped 2B range -> 409 STALE_SEQ in O(1)
+            from app.validate import ValidationError
+
+            try:
+                await sm.handle_event(_make_transfer(sid, 500_000_000, "2026-12-10T23:55:30+06:00", amount=100))
+                assert False, "Expected STALE_SEQ"
+            except ValidationError as exc:
+                assert exc.status == 409 and exc.code == "STALE_SEQ"
+        finally:
+            sm.close()
+
+    asyncio.run(run())
+
+
+def test_nw03_fallback_parser_18_of_18_hard_corpus_and_rejects_unparseable() -> None:
+    """NW-03: Deterministic fallback matches 18/18 hard_corpus rules and refuses unparseable prose (returns None)."""
+    from pathlib import Path as _Path
+    from tools.eval_corpus import eval_sig
+
+    hard_items = json.loads((_Path(__file__).resolve().parent / "corpus_hard.json").read_text(encoding="utf-8"))
+    for i, item in enumerate(hard_items, 1):
+        meta = {"id": f"H-{i}", "priority": 10 + i, "enabled": True, "text": item["text"]}
+        compiled = compile_rule_deterministic(meta)
+        assert compiled is not None, f"Fallback returned None on {item['name']}"
+        assert eval_sig(compiled) == eval_sig(item["expected"]), f"Semantic mismatch on {item['name']}"
+
+    # Unrecognized/gibberish clause must NOT silently become x.undefined; must return None -> 422
+    bad_meta = {
+        "id": "R-BAD",
+        "priority": 10,
+        "enabled": True,
+        "text": "If the purple elephant dances twice on Mars, decline it as mule activity, and keep checking the rest.",
+    }
+    assert compile_rule_deterministic(bad_meta) is None
+
+
+def test_nw04_self_directed_internal_transfer_rejected() -> None:
+    """NW-04: INTERNAL transfer from account A-1 to counterparty A-1 must be rejected."""
+    with TestClient(app) as client:
+        sid = "S-NW04"
+        r1 = client.post("/decide", json=_make_base_session_start(sid, []))
+        assert r1.status_code == 200
+        self_tr = _make_transfer(sid, 2, "2026-12-10T23:56:00+06:00", amount=500, acct="A-1", cid="C-1", rail="INTERNAL", cp_acct="A-1")
+        r2 = client.post("/decide", json=self_tr)
+        assert r2.status_code == 400 and r2.json() == {"error": "INVALID_FIELD"}
+
+
+def test_nw05_duplicate_account_or_customer_in_config_rejected() -> None:
+    """NW-05: Duplicate account_id or customer_id in SESSION_START config.accounts must be rejected."""
+    with TestClient(app) as client:
+        dup_acct = _make_base_session_start(
+            "S-NW05-A",
+            [],
+            accounts=[
+                {"account_id": "A-1", "customer_id": "C-1", "balance": 1000},
+                {"account_id": "A-1", "customer_id": "C-2", "balance": 2000},
+            ],
+        )
+        r_a = client.post("/decide", json=dup_acct)
+        assert r_a.status_code == 400 and r_a.json() == {"error": "INVALID_FIELD"}
+
+        dup_cust = _make_base_session_start(
+            "S-NW05-C",
+            [],
+            accounts=[
+                {"account_id": "A-1", "customer_id": "C-1", "balance": 1000},
+                {"account_id": "A-2", "customer_id": "C-1", "balance": 2000},
+            ],
+        )
+        r_c = client.post("/decide", json=dup_cust)
+        assert r_c.status_code == 400 and r_c.json() == {"error": "INVALID_FIELD"}
+
+
+def test_nw06_session_survives_restart_via_sqlite(tmp_path: Path) -> None:
+    """NW-06: Active session balances, holds, freezes, gap skips, and replay survive process restart."""
+    db_path = tmp_path / "nw06.db"
+
+    async def compile_hold_on_10k(rs: dict[str, Any]) -> list[dict[str, Any]]:
+        if rs.get("rules"):
+            return [
+                {
+                    "id": "R-10K",
+                    "priority": 10,
+                    "enabled": True,
+                    "when": {"fact": "event.amount", "op": "gte", "value": 10000},
+                    "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False},
+                    "stop": False,
+                }
+            ]
+        return []
+
+    async def phase1() -> tuple[dict[str, Any], dict[str, Any]]:
+        sm1 = SessionManager(compile_fn=compile_hold_on_10k, db_path=db_path)
+        try:
+            sid = "S-NW06"
+            await sm1.handle_event(_make_base_session_start(sid, [{"id": "R-10K", "priority": 10, "enabled": True, "text": "hold 10k"}], gap_ms=40))
+            ev2 = _make_transfer(sid, 2, "2026-12-10T23:56:00+06:00", amount=10000, rail="INTERNAL", cp_acct="A-2")
+            st2, body2 = await sm1.handle_event(ev2)
+            assert st2 == 200 and body2["decision"] == "HOLD" and body2["balance_after"] == 90000
+
+            # Skip seq 3, process seq 4 -> amount 2000 APPROVE -> balance 88000
+            ev4 = _make_transfer(sid, 4, "2026-12-10T23:57:00+06:00", amount=2000)
+            st4, body4 = await sm1.handle_event(ev4)
+            assert st4 == 200 and body4["decision"] == "APPROVE" and body4["balance_after"] == 88000
+            return ev2, body2
+        finally:
+            sm1.close()
+
+    async def phase2(ev2: dict[str, Any], orig_body2: dict[str, Any]) -> None:
+        from app.validate import ValidationError
+
+        # Brand new SessionManager instance pointing at same SQLite WAL (simulating container restart)
+        sm2 = SessionManager(compile_fn=compile_hold_on_10k, db_path=db_path)
+        try:
+            sid = "S-NW06"
+            assert sid in sm2.sessions
+            assert sm2.sessions[sid].avail["A-1"] == 88000
+
+            # 1. Duplicate replay of pre-restart seq=2 must return identical stored response
+            st_dup, body_dup = await sm2.handle_event(dict(ev2, received_at="2026-12-10T23:59:00+06:00"))
+            assert st_dup == 200 and body_dup == orig_body2
+
+            # 2. Pre-restart gap seq=3 must still return 409 STALE_SEQ
+            try:
+                await sm2.handle_event(_make_transfer(sid, 3, "2026-12-10T23:56:30+06:00", amount=100))
+                assert False, "Expected STALE_SEQ after restart"
+            except ValidationError as exc:
+                assert exc.status == 409 and exc.code == "STALE_SEQ"
+
+            # 3. ANALYST_VERDICT LEGIT on pre-restart hold seq=2 still credits A-2 (20k -> 30k)!
+            st_v, _ = await sm2.handle_event(
+                {
+                    "session_id": sid,
+                    "seq": 5,
+                    "type": "ANALYST_VERDICT",
+                    "ts": "2026-12-10T23:58:00+06:00",
+                    "received_at": "2026-12-10T23:58:00+06:00",
+                    "ref_seq": 2,
+                    "verdict": "LEGIT",
+                }
+            )
+            assert st_v == 200
+            assert sm2.sessions[sid].avail["A-2"] == 30000
+        finally:
+            sm2.close()
+
+    ev2, body2 = asyncio.run(phase1())
+    asyncio.run(phase2(ev2, body2))

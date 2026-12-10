@@ -548,7 +548,7 @@ class RuleCompiler:
         if not rules:
             return []
 
-        deadline = time.monotonic() + 6.4
+        deadline = time.monotonic() + 5.2
         results_by_idx: dict[int, dict[str, Any]] = {}
         wait_inflight: list[tuple[int, dict[str, Any], asyncio.Future[dict[str, Any]]]] = []
         to_batch: list[tuple[int, dict[str, Any]]] = []

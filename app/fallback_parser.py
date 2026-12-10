@@ -6,6 +6,10 @@ from typing import Any, Optional
 
 logger = logging.getLogger("nightwatch.fallback")
 
+
+class _UnparseableClause(Exception):
+    """Raised when deterministic fallback cannot confidently map a rule clause."""
+
 _REASONS = [
     ("account takeover", "ACCOUNT_TAKEOVER"),
     ("mule activity", "MULE_ACTIVITY"),
@@ -201,8 +205,8 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
     if "any one of an empty list of conditions" in low:
         return {"any": []}
 
-    # Risk score or explicitly unlisted things
-    if "risk score" in low:
+    # Risk score or explicitly unlisted metrics
+    if any(tok in low for tok in ("risk score", "trust score", "fraud score", "credit score")):
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "x.undefined", "op": op, "value": val}
 
@@ -436,12 +440,18 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": fact, "op": op, "value": val}
 
-    if "merchant's country" in low or "merchant country" in low:
+    if "merchant" in low and "country" in low:
         op, val = _extract_op_val(clause, quotes)
         leaf = {"fact": "event.merchant.country", "op": op, "value": val}
+        children: list[dict[str, Any]] = []
         if "card payment" in low:
-            return {"all": [{"fact": "event.type", "op": "eq", "value": "CARD_TXN"}, leaf]}
-        return leaf
+            children.append({"fact": "event.type", "op": "eq", "value": "CARD_TXN"})
+        if re.search(r"\bat\s+pos\b", low):
+            children.append({"fact": "event.entry_mode", "op": "eq", "value": "POS"})
+        elif re.search(r"\bonline\b", low) and "entry mode" not in low:
+            children.append({"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"})
+        children.append(leaf)
+        return {"all": children} if len(children) > 1 else leaf
 
     if "merchant" in low and "category" in low:
         op, val = _extract_op_val(clause, quotes)
@@ -494,6 +504,9 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
 
     # --- Rail ---
     if "rail" in low or any(r in low for r in ("rtgs", "npsb", "beftn", "internal")):
+        if "is one of" in low or "is none of" in low:
+            op, val = _extract_op_val(clause, quotes)
+            return {"fact": "event.rail", "op": op, "value": val}
         for rail in ("RTGS", "NPSB", "BEFTN", "INTERNAL"):
             if rail.lower() in low:
                 leaf = {"fact": "event.rail", "op": "eq", "value": rail}
@@ -549,7 +562,7 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.amount", "op": op, "value": val}
 
-    return {"fact": "x.undefined", "op": "eq", "value": True}
+    raise _UnparseableClause(full)
 
 
 def _protect_non_splitting_phrases(s: str) -> str:
@@ -607,6 +620,47 @@ def _split_top_and(s: str) -> list[str]:
     return [_restore_phrases(x.replace("__COMMA_OR__", ", or ")).strip(" ,.") for x in parts if x.strip(" ,.")]
 
 
+def _flatten_all(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for c in children:
+        if "all" in c and len(c["all"]) > 0:
+            out.extend(c["all"])
+        else:
+            out.append(c)
+    return out
+
+
+def _mask_negated_groups(s: str) -> tuple[str, list[str]]:
+    """Protect nested 'it is not the case that (both ... and ... | either ... or ...)' before outer splits."""
+    groups: list[str] = []
+    # Match innermost 'it is not the case that (either ... or ... | both ... and ...)' cleanly
+    pattern = re.compile(
+        r"it is not the case that\s+(?:"
+        r"either\s+[^.;]+?\s+or\s+[^.;]+?(?=(?:,\s*(?:and|or)\b|\.\s|$))|"
+        r"both\s+.+?\s+and\s+[^,.;]+"
+        r")",
+        re.I,
+    )
+    out = s
+    while True:
+        # Reverse search so inner negated groups (like inside 'both A and not(either X or Y)') mask first
+        matches = list(pattern.finditer(out))
+        if not matches:
+            break
+        changed = False
+        for m in reversed(matches):
+            txt = m.group(0)
+            if txt.lower().startswith("it is not the case that"):
+                idx = len(groups)
+                groups.append(txt)
+                out = out[: m.start()] + f"__NEGGRP{idx}__" + out[m.end() :]
+                changed = True
+                break
+        if not changed:
+            break
+    return out, groups
+
+
 def _parse_cond(s: str, quotes: list[str], parens: list[str]) -> dict[str, Any]:
     s = s.strip(" .,;")
     low = s.lower()
@@ -614,6 +668,48 @@ def _parse_cond(s: str, quotes: list[str], parens: list[str]) -> dict[str, Any]:
     if low.startswith("it is not the case that "):
         inner = s[len("it is not the case that ") :].strip()
         return {"not": _parse_cond(inner, quotes, parens)}
+
+    # Mask inner negated sub-groups before top-level splitting
+    if "it is not the case that " in low:
+        masked_s, neg_groups = _mask_negated_groups(s)
+        if neg_groups:
+            def _parse_with_negs(sub: str) -> dict[str, Any]:
+                sub = sub.strip(" .,;")
+                m_only = re.fullmatch(r"__NEGGRP(\d+)__", sub)
+                if m_only:
+                    return _parse_cond(neg_groups[int(m_only.group(1))], quotes, parens)
+                if "__NEGGRP" not in sub:
+                    return _parse_cond(sub, quotes, parens)
+                # Replace placeholders inside recursive tree after splitting
+                unmasked = re.sub(r"__NEGGRP(\d+)__", lambda m: neg_groups[int(m.group(1))], sub)
+                return _parse_cond(unmasked, quotes, parens)
+
+            # Check ", and any one of these holds: <RHS>" or ", and all of these hold: <RHS>"
+            m_any_tail = re.search(r",\s*and\s+any\s+one\s+of\s+these\s+(?:holds|is true|are met):\s*(.+)$", masked_s, re.I)
+            if m_any_tail:
+                prefix = masked_s[: m_any_tail.start()].strip()
+                rhs = m_any_tail.group(1).strip()
+                and_children = _flatten_all([_parse_with_negs(p) for p in _split_top_and(prefix)])
+                # Split rhs on ", or both " / ", or " while keeping "both ... and ..." intact
+                or_branches = _split_top_or(rhs)
+                or_children = [_parse_with_negs(b) for b in or_branches]
+                return {"all": [*and_children, {"any": or_children}]}
+
+            and_parts = _split_top_and(masked_s)
+            if len(and_parts) > 1:
+                return {"all": _flatten_all([_parse_with_negs(p) for p in and_parts])}
+            or_parts = _split_top_or(masked_s)
+            if len(or_parts) > 1:
+                return {"any": [_parse_with_negs(p) for p in or_parts]}
+
+    # Check ", and any one of these holds: <RHS>"
+    m_any_tail = re.search(r",\s*and\s+any\s+one\s+of\s+these\s+(?:holds|is true|are met):\s*(.+)$", s, re.I)
+    if m_any_tail:
+        prefix = s[: m_any_tail.start()].strip()
+        rhs = m_any_tail.group(1).strip()
+        and_children = _flatten_all([_parse_cond(p, quotes, parens) for p in _split_top_and(prefix)])
+        or_children = [_parse_cond(b, quotes, parens) for b in _split_top_or(rhs)]
+        return {"all": [*and_children, {"any": or_children}]}
 
     # "X, and on top of both of those either Y or Z"
     m_top = re.search(r",?\s*and\s+on\s+top\s+of\s+both\s+of\s+those\s+either\s+(.+)$", s, re.I)
@@ -629,12 +725,18 @@ def _parse_cond(s: str, quotes: list[str], parens: list[str]) -> dict[str, Any]:
         rest = s[5:].strip()
         parts = _split_top_and(rest)
         if len(parts) > 1:
-            return {"all": [_parse_cond(p, quotes, parens) for p in parts]}
+            return {"all": _flatten_all([_parse_cond(p, quotes, parens) for p in parts])}
 
     # Top-level "either ... or ..." without outer ", and "
     if low.startswith("either ") and ", and " not in low:
         rest = s[7:].strip()
         or_parts = _split_top_or(rest)
+        if len(or_parts) > 1:
+            return {"any": [_parse_cond(p, quotes, parens) for p in or_parts]}
+
+    # Top-level ", or it's ..." / ", or it is ..." branch split (avoids splitting inner "where X and Y" across branches)
+    if re.search(r",\s+or\s+(?:it's|it\s+is)\b", low) and not re.search(r",\s+and\s+", low):
+        or_parts = re.split(r",\s+or\s+(?=(?:it's|it\s+is)\b)", s, flags=re.I)
         if len(or_parts) > 1:
             return {"any": [_parse_cond(p, quotes, parens) for p in or_parts]}
 
@@ -670,7 +772,11 @@ def compile_rule_deterministic(rule_meta: dict[str, Any]) -> Optional[dict[str, 
     decision, reason, freeze, stop = outcome
     masked, quotes, parens = _mask(text)
     cond_text = _extract_condition_text(masked)
-    when = _parse_cond(cond_text, quotes, parens) if cond_text else {"all": []}
+    try:
+        when = _parse_cond(cond_text, quotes, parens) if cond_text else {"all": []}
+    except _UnparseableClause as exc:
+        logger.warning("Deterministic fallback could not parse clause in rule %s: %s", rule_meta["id"], exc)
+        return None
     logger.warning("Using emergency deterministic fallback parser for rule %s", rule_meta["id"])
     return {
         "id": rule_meta["id"],

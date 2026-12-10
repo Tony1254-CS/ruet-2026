@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from app.engine import ACK_BODY, apply_analyst_verdict, process_money_event
@@ -19,6 +21,31 @@ def event_fingerprint(payload: dict[str, Any]) -> str:
     return json.dumps(copied, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+class _GivenUpView:
+    """Compact range-backed view preserving O(1) memory/time for arbitrary seq gaps."""
+
+    def __init__(self, ranges: list[tuple[int, int]]) -> None:
+        self._ranges = ranges
+
+    def __contains__(self, seq: object) -> bool:
+        if type(seq) is not int:
+            return False
+        return any(lo <= seq < hi for lo, hi in self._ranges)
+
+    def __len__(self) -> int:
+        return sum(hi - lo for lo, hi in self._ranges)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _GivenUpView):
+            return self._ranges == other._ranges
+        if isinstance(other, set):
+            if len(self) > 10000:
+                return False
+            expanded = {x for lo, hi in self._ranges for x in range(lo, hi)}
+            return expanded == other
+        return False
+
+
 @dataclass
 class PendingEvent:
     seq: int
@@ -27,6 +54,9 @@ class PendingEvent:
     future: asyncio.Future[tuple[int, dict[str, Any]]]
     compile_task: Optional[asyncio.Task[Optional[list[dict[str, Any]]]]] = None
     arrived_at: float = field(default_factory=time.monotonic)
+    waiters: int = 1
+    started: bool = False
+    aborted: bool = False
 
 
 @dataclass
@@ -44,7 +74,7 @@ class Session:
     next_seq: int = 1
     responses: dict[int, tuple[int, dict[str, Any], str]] = field(default_factory=dict)
     pending: dict[int, PendingEvent] = field(default_factory=dict)
-    given_up: set[int] = field(default_factory=set)
+    given_up_ranges: list[tuple[int, int]] = field(default_factory=list)
     history: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     events_by_seq: dict[int, dict[str, Any]] = field(default_factory=dict)
     holds: dict[int, dict[str, Any]] = field(default_factory=dict)
@@ -54,14 +84,145 @@ class Session:
     draining: bool = False
     last_touch: float = field(default_factory=time.monotonic)
 
+    @property
+    def given_up(self) -> _GivenUpView:
+        return _GivenUpView(self.given_up_ranges)
+
+    def add_given_up_range(self, lo: int, hi: int) -> None:
+        if lo >= hi:
+            return
+        if self.given_up_ranges and self.given_up_ranges[-1][1] == lo:
+            prev_lo, _ = self.given_up_ranges[-1]
+            self.given_up_ranges[-1] = (prev_lo, hi)
+        else:
+            self.given_up_ranges.append((lo, hi))
+
+    def is_given_up(self, seq: int) -> bool:
+        return any(lo <= seq < hi for lo, hi in self.given_up_ranges)
+
 
 CompileFn = Callable[[dict[str, Any]], Awaitable[Optional[list[dict[str, Any]]]]]
 
 
 class SessionManager:
-    def __init__(self, compile_fn: CompileFn) -> None:
+    def __init__(
+        self,
+        compile_fn: CompileFn,
+        db_path: Optional[Path] = None,
+        request_timeout_s: float = 7.3,
+    ) -> None:
         self.sessions: dict[str, Session] = {}
         self.compile_fn = compile_fn
+        self.db_path = db_path
+        self.request_timeout_s = request_timeout_s
+        self._db: Optional[sqlite3.Connection] = None
+        if self.db_path is not None:
+            self._init_db()
+
+    def _init_db(self) -> None:
+        assert self.db_path is not None
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS sessions ("
+                "session_id TEXT PRIMARY KEY, "
+                "updated_at REAL NOT NULL, "
+                "state_json TEXT NOT NULL)"
+            )
+            self._db = conn
+            self._load_sessions()
+        except Exception as exc:
+            logger.warning("Failed initializing session persistence DB: %s", exc)
+            self._db = None
+
+    def close(self) -> None:
+        if self._db is not None:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            self._db = None
+
+    @staticmethod
+    def _serialize_session(sess: Session) -> str:
+        obj = {
+            "session_id": sess.session_id,
+            "hold_capacity_per_hour": sess.hold_capacity_per_hour,
+            "gap_timeout_ms": sess.gap_timeout_ms,
+            "accounts": sorted(sess.accounts),
+            "account_owners": sess.account_owners,
+            "avail": sess.avail,
+            "default_outcome": sess.default_outcome,
+            "rules": sess.rules,
+            "end_seq": sess.end_seq,
+            "frozen": sorted(sess.frozen),
+            "next_seq": sess.next_seq,
+            "responses": {str(k): [v[0], v[1], v[2]] for k, v in sess.responses.items()},
+            "given_up_ranges": [[lo, hi] for lo, hi in sess.given_up_ranges],
+            "history": [[ep, ev] for ep, ev in sess.history],
+            "events_by_seq": {str(k): v for k, v in sess.events_by_seq.items()},
+            "holds": {str(k): v for k, v in sess.holds.items()},
+            "cap_used": sess.cap_used,
+            "fraud_payees": sorted(sess.fraud_payees),
+        }
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _deserialize_session(raw: str) -> Session:
+        d = json.loads(raw)
+        return Session(
+            session_id=d["session_id"],
+            hold_capacity_per_hour=d["hold_capacity_per_hour"],
+            gap_timeout_ms=d["gap_timeout_ms"],
+            accounts=set(d["accounts"]),
+            account_owners=dict(d["account_owners"]),
+            avail=dict(d["avail"]),
+            default_outcome=dict(d["default_outcome"]),
+            rules=d["rules"],
+            end_seq=d["end_seq"],
+            frozen=set(d["frozen"]),
+            next_seq=d["next_seq"],
+            responses={int(k): (v[0], v[1], v[2]) for k, v in d["responses"].items()},
+            given_up_ranges=[(r[0], r[1]) for r in d["given_up_ranges"]],
+            history=[(item[0], item[1]) for item in d["history"]],
+            events_by_seq={int(k): v for k, v in d["events_by_seq"].items()},
+            holds={int(k): v for k, v in d["holds"].items()},
+            cap_used=dict(d["cap_used"]),
+            fraud_payees=set(d["fraud_payees"]),
+        )
+
+    def _load_sessions(self) -> None:
+        if self._db is None:
+            return
+        cutoff = time.time() - 6 * 3600
+        try:
+            self._db.execute("DELETE FROM sessions WHERE updated_at < ?", (cutoff,))
+            rows = self._db.execute("SELECT state_json FROM sessions").fetchall()
+            for (raw,) in rows:
+                try:
+                    sess = self._deserialize_session(raw)
+                    self.sessions[sess.session_id] = sess
+                except Exception as exc:
+                    logger.warning("Skipping corrupt persisted session row: %s", exc)
+            if self.sessions:
+                logger.info("Restored %d active sessions from SQLite WAL", len(self.sessions))
+        except Exception as exc:
+            logger.warning("Failed hydrating sessions from SQLite: %s", exc)
+
+    def _save_session(self, sess: Session) -> None:
+        if self._db is None:
+            return
+        try:
+            raw = self._serialize_session(sess)
+            self._db.execute(
+                "INSERT OR REPLACE INTO sessions (session_id, updated_at, state_json) VALUES (?, ?, ?)",
+                (sess.session_id, time.time(), raw),
+            )
+        except Exception as exc:
+            logger.warning("Failed persisting session %s: %s", sess.session_id, exc)
 
     def get_session_accounts(self, session_id: str) -> Optional[set[str]]:
         sess = self.sessions.get(session_id)
@@ -75,7 +236,7 @@ class SessionManager:
             "owners": sess.account_owners,
             "next_seq": sess.next_seq,
             "known_seqs": set(sess.responses.keys()) | set(sess.pending.keys()),
-            "given_up": sess.given_up,
+            "is_given_up": sess.is_given_up,
             "end_seq": sess.end_seq,
         }
 
@@ -96,6 +257,7 @@ class SessionManager:
             default_outcome=default_outcome,
         )
         self.sessions[sess.session_id] = sess
+        self._save_session(sess)
         return sess
 
     def _cancel_gap_timer(self, sess: Session) -> None:
@@ -120,10 +282,10 @@ class SessionManager:
             await self._drain(sess)
             return
         m = min(sess.pending.keys())
-        for missing_seq in range(sess.next_seq, m):
-            sess.given_up.add(missing_seq)
+        sess.add_given_up_range(sess.next_seq, m)
         logger.info("Session %s gap timeout: skipped %d..%d -> next_seq=%d", sess.session_id, sess.next_seq, m - 1, m)
         sess.next_seq = m
+        self._save_session(sess)
         await self._drain(sess)
 
     async def _process_one(self, sess: Session, item: PendingEvent) -> tuple[int, dict[str, Any]]:
@@ -134,6 +296,9 @@ class SessionManager:
         if etype in ("SESSION_START", "RULES_UPDATE"):
             assert item.compile_task is not None
             compiled = await item.compile_task
+            if item.aborted:
+                return 504, {"error": "TIMEOUT"}
+            item.started = True
             if compiled is None:
                 sess.events_by_seq[seq] = ev
                 sess.history.append((parse_ts_epoch(ev["ts"]), ev))
@@ -147,6 +312,7 @@ class SessionManager:
             sess.history.append((parse_ts_epoch(ev["ts"]), ev))
             return 200, dict(ACK_BODY)
 
+        item.started = True
         if etype == "ANALYST_VERDICT":
             apply_analyst_verdict(sess, ev)
             sess.events_by_seq[seq] = ev
@@ -172,12 +338,23 @@ class SessionManager:
             while sess.next_seq in sess.pending:
                 self._cancel_gap_timer(sess)
                 item = sess.pending[sess.next_seq]
+                if item.aborted:
+                    sess.pending.pop(item.seq, None)
+                    break
                 t_before = time.monotonic()
                 try:
                     status, body = await self._process_one(sess, item)
+                except asyncio.CancelledError:
+                    sess.pending.pop(item.seq, None)
+                    break
                 except Exception as exc:
                     logger.exception("Unhandled error processing seq=%d in %s: %s", item.seq, sess.session_id, exc)
                     status, body = 500, {"error": "INTERNAL_ERROR"}
+
+                if item.aborted:
+                    sess.pending.pop(item.seq, None)
+                    break
+
                 if item.payload["type"] in ("SESSION_START", "RULES_UPDATE"):
                     compile_dt = time.monotonic() - t_before
                     if compile_dt > 0:
@@ -189,6 +366,7 @@ class SessionManager:
                 sess.pending.pop(item.seq, None)
                 sess.responses[item.seq] = (status, body, item.fp)
                 sess.next_seq += 1
+                self._save_session(sess)
                 if not item.future.done():
                     item.future.set_result((status, body))
         finally:
@@ -196,6 +374,20 @@ class SessionManager:
 
         if sess.pending and sess.next_seq not in sess.pending:
             self._arm_gap_timer(sess)
+
+    async def _await_pending_event(self, sess: Session, item: PendingEvent) -> tuple[int, dict[str, Any]]:
+        try:
+            return await asyncio.wait_for(asyncio.shield(item.future), timeout=self.request_timeout_s)
+        except asyncio.TimeoutError:
+            item.waiters -= 1
+            if item.waiters <= 0 and not item.future.done() and not item.started:
+                item.aborted = True
+                sess.pending.pop(item.seq, None)
+                if item.compile_task is not None and not item.compile_task.done():
+                    item.compile_task.cancel()
+                if sess.pending and sess.next_seq not in sess.pending and not sess.draining:
+                    self._arm_gap_timer(sess)
+            raise
 
     async def handle_event(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         session_id = payload["session_id"]
@@ -218,10 +410,11 @@ class SessionManager:
         if seq in sess.pending:
             pend = sess.pending[seq]
             if pend.fp == fp:
-                return await asyncio.wait_for(asyncio.shield(pend.future), timeout=7.3)
+                pend.waiters += 1
+                return await self._await_pending_event(sess, pend)
             raise ValidationError(409, "PAYLOAD_MISMATCH")
 
-        if seq in sess.given_up or seq < sess.next_seq:
+        if sess.is_given_up(seq) or seq < sess.next_seq:
             raise ValidationError(409, "STALE_SEQ")
 
         clean_payload = sanitize_event(payload)
@@ -233,16 +426,17 @@ class SessionManager:
         elif etype == "RULES_UPDATE":
             compile_task = asyncio.create_task(self.compile_fn(clean_payload["rules"]))
 
-        sess.pending[seq] = PendingEvent(
+        item = PendingEvent(
             seq=seq,
             fp=fp,
             payload=clean_payload,
             future=fut,
             compile_task=compile_task,
         )
+        sess.pending[seq] = item
 
         asyncio.create_task(self._drain(sess))
-        return await asyncio.wait_for(asyncio.shield(fut), timeout=7.3)
+        return await self._await_pending_event(sess, item)
 
     def cleanup_idle(self, max_idle_seconds: float = 6 * 3600) -> int:
         now = time.monotonic()
@@ -250,4 +444,9 @@ class SessionManager:
         for sid in stale:
             self._cancel_gap_timer(self.sessions[sid])
             del self.sessions[sid]
+            if self._db is not None:
+                try:
+                    self._db.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
+                except Exception:
+                    pass
         return len(stale)
