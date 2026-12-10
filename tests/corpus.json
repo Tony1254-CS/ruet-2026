@@ -52,6 +52,7 @@
       "when": {
         "all": [
           {"fact": "event.customer.age_band", "op": "eq", "value": "60+"},
+          {"fact": "event.type", "op": "eq", "value": "TRANSFER"},
           {"fact": "event.rail", "op": "eq", "value": "RTGS"}
         ]
       },
@@ -405,6 +406,7 @@
     "expected": {
       "when": {
         "all": [
+          {"fact": "event.type", "op": "eq", "value": "TRANSFER"},
           {"fact": "counterparty.first_seen_days", "op": "lte", "value": 3},
           {"fact": "event.customer.account_age_days", "op": "lt", "value": 30}
         ]

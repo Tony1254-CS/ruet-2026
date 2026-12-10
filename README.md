@@ -7,7 +7,7 @@ Real-time fraud rule engine HTTP service for **Byte City Bank** (`GET /health` a
 - **Web Framework / ASGI Server:** FastAPI + Uvicorn (single worker, single process, in-memory per-session state with asyncio)
 - **HTTP Client:** HTTPX (`httpx.AsyncClient`)
 - **Testing:** pytest
-- **LLM Compiler:** Groq OpenAI-compatible Chat Completions API (`openai/gpt-oss-120b` primary, `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` fallbacks, multi-key/multi-model rate-limit bucket tracking)
+- **LLM Compiler:** Groq OpenAI-compatible Chat Completions API (`openai/gpt-oss-120b` primary, `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` fallbacks, multi-key/multi-model rate-limit bucket tracking, batched per-ruleset compilation)
 
 ## Architecture
 - `app/main.py`: FastAPI endpoints (`GET /health`, `POST /decide`), raw JSON body decoding (`MALFORMED_JSON`), idle session eviction.

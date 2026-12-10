@@ -201,6 +201,9 @@ def validate_event(
     if event_type not in EVENT_TYPES:
         raise ValidationError(400, "UNKNOWN_TYPE")
 
+    if event_type == "SESSION_START" and payload["seq"] != 1:
+        raise ValidationError(400, "INVALID_FIELD")
+
     # 3. Session existence
     session_accounts = get_session_accounts(session_id)
     if event_type != "SESSION_START" and session_accounts is None:

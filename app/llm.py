@@ -86,7 +86,7 @@ class LLMClient:
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(4.0, connect=2.5))
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(5.5, connect=2.5))
         return self._client
 
     async def aclose(self) -> None:
@@ -104,7 +104,7 @@ class LLMClient:
                 pairs.append((idx, m))
         return pairs
 
-    def _is_bucket_available(self, pair: tuple[int, str], est_tokens: int = 2600) -> bool:
+    def _is_bucket_available(self, pair: tuple[int, str], est_tokens: int) -> bool:
         now = time.monotonic()
         st = self.buckets.get(pair)
         if st is None:
@@ -114,6 +114,19 @@ class LLMClient:
         if st.remaining_tokens is not None and st.remaining_tokens < est_tokens and now < st.reset_at:
             return False
         return True
+
+    def _earliest_ready(self, pairs: list[tuple[int, str]], est_tokens: int) -> Optional[float]:
+        now = time.monotonic()
+        times: list[float] = []
+        for p in pairs:
+            st = self.buckets.get(p)
+            if st is None:
+                return now
+            t = st.cooldown_until
+            if st.remaining_tokens is not None and st.remaining_tokens < est_tokens:
+                t = max(t, st.reset_at)
+            times.append(t)
+        return min(times) if times else None
 
     def _update_headers(self, pair: tuple[int, str], headers: httpx.Headers) -> None:
         st = self.buckets.setdefault(pair, BucketState())
@@ -135,6 +148,7 @@ class LLMClient:
         system_prompt: str,
         user_prompt: str,
         timeout_s: float,
+        max_tokens: int,
     ) -> tuple[str, int, httpx.Headers]:
         client = self._get_client()
         url = f"{self.base_url}/chat/completions"
@@ -145,6 +159,7 @@ class LLMClient:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0,
+            "max_completion_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
         if "gpt-oss" in model:
@@ -176,6 +191,7 @@ class LLMClient:
         system_prompt: str,
         user_prompt: str,
         timeout_s: float,
+        max_tokens: int,
     ) -> tuple[str, int, httpx.Headers]:
         client = self._get_client()
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -184,6 +200,7 @@ class LLMClient:
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": {
                 "temperature": 0,
+                "maxOutputTokens": max_tokens,
                 "responseMimeType": "application/json",
             },
         }
@@ -207,57 +224,97 @@ class LLMClient:
         user_prompt: str,
         deadline: float,
         preferred_pair_idx: int = 0,
+        max_tokens: int = 1100,
     ) -> LLMResult:
         if not self.keys:
             raise RuntimeError("No LLM API keys configured")
 
-        pairs = self._candidate_pairs()
-        if preferred_pair_idx > 0 and len(pairs) > 1:
-            shift = preferred_pair_idx % len(pairs)
-            pairs = pairs[shift:] + pairs[:shift]
+        base_pairs = self._candidate_pairs()
+        if preferred_pair_idx > 0 and len(base_pairs) > 1:
+            shift = preferred_pair_idx % len(base_pairs)
+            base_pairs = base_pairs[shift:] + base_pairs[:shift]
 
-        # Try available buckets first, then any remaining buckets as last resort
-        available = [p for p in pairs if self._is_bucket_available(p)]
-        fallback = [p for p in pairs if p not in available]
-        ordered = available + fallback
-
+        est_tokens = 2800 + min(max_tokens, 800)
         last_err: Optional[Exception] = None
-        for key_idx, model in ordered:
-            rem_budget = deadline - time.monotonic()
-            if rem_budget <= 0.25:
+        tried_soft_bypass = False
+
+        while time.monotonic() < deadline - 0.25:
+            available = [p for p in base_pairs if self._is_bucket_available(p, est_tokens)]
+            if not available:
+                earliest = self._earliest_ready(base_pairs, est_tokens)
+                if earliest is not None and earliest > time.monotonic() + 0.05 and earliest < deadline - 1.5:
+                    sleep_s = earliest - time.monotonic()
+                    logger.info("All LLM buckets cooling down; sleeping %.2fs before retry", sleep_s)
+                    await asyncio.sleep(sleep_s)
+                    continue
+                if not tried_soft_bypass:
+                    tried_soft_bypass = True
+                    available = [
+                        p for p in base_pairs
+                        if time.monotonic() >= (self.buckets.get(p).cooldown_until if self.buckets.get(p) else 0.0)
+                    ]
+                if not available:
+                    break
+
+            any_attempted = False
+            for key_idx, model in available:
+                rem_budget = deadline - time.monotonic()
+                if rem_budget <= 0.25:
+                    break
+                any_attempted = True
+                timeout_s = min(5.2, rem_budget)
+                key = self.keys[key_idx]
+                pair = (key_idx, model)
+                t0 = time.monotonic()
+                try:
+                    if self.provider == "gemini":
+                        content, prompt_tokens, headers = await self._call_gemini(
+                            key, model, system_prompt, user_prompt, timeout_s, max_tokens
+                        )
+                    else:
+                        content, prompt_tokens, headers = await self._call_openai_compat(
+                            key, model, system_prompt, user_prompt, timeout_s, max_tokens
+                        )
+                    self._update_headers(pair, headers)
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    return LLMResult(
+                        content=content,
+                        model=model,
+                        key_label=f"key#{key_idx + 1}",
+                        latency_ms=latency_ms,
+                        prompt_tokens=prompt_tokens,
+                    )
+                except _RateLimitError as exc:
+                    st = self.buckets.setdefault(pair, BucketState())
+                    wait_s = _parse_reset_seconds(
+                        exc.headers.get("retry-after") or exc.headers.get("x-ratelimit-reset-tokens")
+                    )
+                    st.cooldown_until = time.monotonic() + min(max(wait_s, 1.0), 30.0)
+                    st.remaining_tokens = 0
+                    st.reset_at = st.cooldown_until
+                    logger.warning("429 on (%s, key#%d), cooling down %.1fs", model, key_idx + 1, wait_s)
+                    last_err = exc
+                except (
+                    httpx.TimeoutException,
+                    httpx.HTTPError,
+                    KeyError,
+                    IndexError,
+                    ValueError,
+                    asyncio.TimeoutError,
+                ) as exc:
+                    logger.warning("LLM call error on (%s, key#%d): %s", model, key_idx + 1, type(exc).__name__)
+                    last_err = exc
+
+            if not any_attempted:
                 break
-            timeout_s = min(4.0, rem_budget)
-            key = self.keys[key_idx]
-            pair = (key_idx, model)
-            t0 = time.monotonic()
-            try:
-                if self.provider == "gemini":
-                    content, prompt_tokens, headers = await self._call_gemini(
-                        key, model, system_prompt, user_prompt, timeout_s
-                    )
-                else:
-                    content, prompt_tokens, headers = await self._call_openai_compat(
-                        key, model, system_prompt, user_prompt, timeout_s
-                    )
-                self._update_headers(pair, headers)
-                latency_ms = int((time.monotonic() - t0) * 1000)
-                return LLMResult(
-                    content=content,
-                    model=model,
-                    key_label=f"key#{key_idx + 1}",
-                    latency_ms=latency_ms,
-                    prompt_tokens=prompt_tokens,
-                )
-            except _RateLimitError as exc:
-                st = self.buckets.setdefault(pair, BucketState())
-                wait_s = _parse_reset_seconds(exc.headers.get("retry-after") or exc.headers.get("x-ratelimit-reset-tokens"))
-                st.cooldown_until = time.monotonic() + min(max(wait_s, 2.0), 30.0)
-                st.remaining_tokens = 0
-                logger.warning("429 on (%s, key#%d), cooling down %.1fs", model, key_idx + 1, wait_s)
-                last_err = exc
-            except (httpx.TimeoutException, httpx.HTTPError, KeyError, IndexError, ValueError, asyncio.TimeoutError) as exc:
-                logger.warning("LLM call error on (%s, key#%d): %s", model, key_idx + 1, type(exc).__name__)
-                last_err = exc
+
+            earliest = self._earliest_ready(base_pairs, est_tokens)
+            if isinstance(last_err, _RateLimitError) and earliest is not None and earliest < deadline - 1.5:
+                sleep_s = max(0.05, earliest - time.monotonic())
+                logger.info("Rate-limited across buckets; sleeping %.2fs before retry", sleep_s)
+                await asyncio.sleep(sleep_s)
+                continue
+            break
 
         raise RuntimeError(f"All LLM attempts failed: {last_err}")
 

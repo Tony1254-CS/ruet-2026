@@ -26,6 +26,7 @@ class PendingEvent:
     payload: dict[str, Any]
     future: asyncio.Future[tuple[int, dict[str, Any]]]
     compile_task: Optional[asyncio.Task[Optional[list[dict[str, Any]]]]] = None
+    arrived_at: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -90,7 +91,9 @@ class SessionManager:
         if sess.gap_timer is not None or not sess.pending:
             return
         loop = asyncio.get_running_loop()
-        delay_s = sess.gap_timeout_ms / 1000.0
+        earliest_arrived = min(p.arrived_at for p in sess.pending.values())
+        elapsed_s = time.monotonic() - earliest_arrived
+        delay_s = max(0.05, (sess.gap_timeout_ms / 1000.0) - elapsed_s)
         sess.gap_timer = loop.call_later(delay_s, lambda: asyncio.create_task(self._on_gap_timeout(sess)))
 
     async def _on_gap_timeout(self, sess: Session) -> None:

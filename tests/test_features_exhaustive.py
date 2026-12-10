@@ -74,7 +74,123 @@ def test_remaining_features_include_current_and_distinct() -> None:
     assert compute_feature("f.cp_senders_30m", tr_cur, t_now, h) == 2
     assert compute_feature("f.dev_people_60m", tr_cur, t_now, h) == 2  # C-2 and C-3 (current excluded)
     assert compute_feature("f.dev_fail_30m", tr_cur, t_now, h) == 1
+    assert compute_feature("f.payers_60m", tr_cur, t_now, h) == 1
+    assert compute_feature("f.senders_to_cp_60m", tr_cur, t_now, h) == 2
+    assert compute_feature("f.out_cnt_60m", tr_cur, t_now, h) == 1
+    assert compute_feature("f.out_count_10m", tr_cur, t_now, h) == 0
+    assert compute_feature("f.out_count_25m", tr_cur, t_now, h) == 1
+    assert compute_feature("f.out_sum_15m", tr_cur, t_now, h) == 0
+    assert compute_feature("f.out_sum_60m", tr_cur, t_now, h) == 1000
+    assert compute_feature("f.out_sum_90m", tr_cur, t_now, h) == 1000
+    assert compute_feature("f.out_new_sum_90m", tr_cur, t_now, h) == 0
+    assert compute_feature("f.cust_amt_60m", tr_cur, t_now, h) == 0
     assert len(FEATURE_SPECS) == 49
+
+
+def test_analyst_verdict_fraud_marks_payee_even_on_approved_transfer() -> None:
+    async def run() -> None:
+        async def ok_compile(_: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
+            return [{
+                "id": "R-CF",
+                "priority": 10,
+                "enabled": True,
+                "when": {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True},
+                "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False},
+                "stop": True,
+            }]
+
+        sm = SessionManager(compile_fn=ok_compile)
+        start = {
+            "session_id": "S-CF",
+            "seq": 1,
+            "type": "SESSION_START",
+            "ts": "2026-12-10T22:00:00+06:00",
+            "received_at": "2026-12-10T22:00:00+06:00",
+            "config": {
+                "night_start": "2026-12-10T22:00:00+06:00",
+                "night_end": "2026-12-11T04:00:00+06:00",
+                "hold_capacity_per_hour": 5,
+                "gap_timeout_ms": 150,
+                "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 10000}],
+                "rules": {"version": "R-1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+            },
+        }
+        await sm.handle_event(start)
+        t2 = _ev("TRANSFER", 2, "2026-12-10T22:01:00+06:00", account_id="A-1", amount=1000, rail="NPSB", device_id="D-1", geo="Dhaka", counterparty={"account_id": "X-BAD", "bank": "B", "name": "N", "first_seen": None})
+        t2["session_id"] = "S-CF"
+        _, b2 = await sm.handle_event(t2)
+        assert b2["decision"] == "APPROVE"
+        assert b2["facts"]["counterparty.confirmed_fraud"] is False
+
+        v3 = {
+            "session_id": "S-CF", "seq": 3, "type": "ANALYST_VERDICT",
+            "ts": "2026-12-10T22:02:00+06:00", "received_at": "2026-12-10T22:02:00+06:00",
+            "ref_seq": 2, "verdict": "FRAUD",
+        }
+        await sm.handle_event(v3)
+        # Balance unchanged (it was APPROVE, not HOLD), yet payee X-BAD is now confirmed_fraud!
+        assert sm.sessions["S-CF"].avail["A-1"] == 9000
+
+        t4 = _ev("TRANSFER", 4, "2026-12-10T22:03:00+06:00", account_id="A-1", amount=500, rail="NPSB", device_id="D-1", geo="Dhaka", counterparty={"account_id": "X-BAD", "bank": "B", "name": "N", "first_seen": None})
+        t4["session_id"] = "S-CF"
+        _, b4 = await sm.handle_event(t4)
+        assert b4["decision"] == "DECLINE"
+        assert b4["reason_codes"] == ["MULE_ACTIVITY"]
+        assert b4["facts"]["counterparty.confirmed_fraud"] is True
+
+    asyncio.run(run())
+
+
+def test_multi_gap_concurrent_drain_fast() -> None:
+    import time
+
+    async def run() -> None:
+        async def ok_compile(_: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
+            return []
+
+        sm = SessionManager(compile_fn=ok_compile)
+        start = {
+            "session_id": "S-MG",
+            "seq": 1,
+            "type": "SESSION_START",
+            "ts": "2026-12-10T22:00:00+06:00",
+            "received_at": "2026-12-10T22:00:00+06:00",
+            "config": {
+                "night_start": "2026-12-10T22:00:00+06:00",
+                "night_end": "2026-12-11T04:00:00+06:00",
+                "hold_capacity_per_hour": 5,
+                "gap_timeout_ms": 300,
+                "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 10000}],
+                "rules": {"version": "R-1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+            },
+        }
+        await sm.handle_event(start)
+
+        seqs = [3, 5, 7, 9, 11]
+        events = []
+        for s in seqs:
+            ev = _ev(
+                "TRANSFER",
+                s,
+                f"2026-12-10T22:{s:02d}:00+06:00",
+                account_id="A-1",
+                amount=100,
+                rail="NPSB",
+                device_id="D-1",
+                geo="Dhaka",
+                counterparty={"account_id": "X-1", "bank": "B", "name": "N", "first_seen": None},
+            )
+            ev["session_id"] = "S-MG"
+            events.append(ev)
+
+        t0 = time.monotonic()
+        results = await asyncio.gather(*(sm.handle_event(ev) for ev in events))
+        elapsed = time.monotonic() - t0
+        assert all(st == 200 and body["decision"] == "APPROVE" for st, body in results)
+        assert elapsed < 0.8, f"Multi-gap cascaded too slowly: {elapsed:.2f}s"
+        assert sm.sessions["S-MG"].given_up == {2, 4, 6, 8, 10}
+
+    asyncio.run(run())
 
 
 def test_real_gap_timeout_and_session_start_422() -> None:

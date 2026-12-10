@@ -496,3 +496,111 @@ def test_combine_and_compiler_normalise() -> None:
         {"id": "R", "priority": 1, "enabled": True},
     )
     assert semantic_signature(a) == semantic_signature(b)
+
+
+def test_batch_compile_and_fallback_single_retry() -> None:
+    from app.compiler import RuleCompiler
+
+    class FakeLLM:
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        async def complete_json(self, system_prompt: str, user_prompt: str, deadline: float, preferred_pair_idx: int = 0, max_tokens: int = 1100):
+            from app.llm import LLMResult
+            # First call is batch of 2 rules: intentionally omit R2 so single-rule fallback runs
+            n_rules = user_prompt.count("<RULE ")
+            self.calls.append(n_rules)
+            if n_rules == 2:
+                content = json.dumps({
+                    "rules": [{
+                        "id": "R1",
+                        "when": {"fact": "event.amount", "op": "gte", "value": 5000},
+                        "then": {"decision": "HOLD", "reason": "NONE", "freeze": False},
+                        "stop": False,
+                    }]
+                })
+            else:
+                content = json.dumps({
+                    "rules": [{
+                        "id": "R2",
+                        "when": {"fact": "txn.hour", "op": "lte", "value": 4},
+                        "then": {"decision": "DECLINE", "reason": "DORMANT_REACTIVATION", "freeze": True},
+                        "stop": True,
+                    }]
+                })
+            return LLMResult(content=content, model="fake", key_label="key#1", latency_ms=10, prompt_tokens=100)
+
+    async def run() -> None:
+        fake = FakeLLM()
+        comp = RuleCompiler(llm=fake)  # type: ignore[arg-type]
+        ruleset = {
+            "version": "R-BATCH",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {"id": "R1", "priority": 10, "enabled": True, "text": "text one"},
+                {"id": "R2", "priority": 20, "enabled": True, "text": "text two"},
+            ],
+        }
+        res = await comp.compile_ruleset(ruleset)
+        assert res is not None and len(res) == 2
+        assert res[0]["id"] == "R1" and res[0]["when"]["fact"] == "event.amount"
+        assert res[1]["id"] == "R2" and res[1]["then"]["freeze"] is True
+        assert fake.calls == [2, 1]
+        # Second call hits cache with zero LLM calls
+        res2 = await comp.compile_ruleset(ruleset)
+        assert res2 is not None and fake.calls == [2, 1]
+
+    asyncio.run(run())
+
+
+def test_self_healing_aliases_and_disabled_skip() -> None:
+    from app.compiler import RuleCompiler
+
+    # Alias slips & fuzzy reason typo healing
+    healed = normalise_compiled_rule(
+        {
+            "when": {
+                "all": [
+                    {"fact": "event.amount_pct_of_monthly_avg", "op": "gte", "value": 200},
+                    {"fact": "f.failed_logins_25m", "op": "gte", "value": 3},
+                    {"fact": "f.cp_senders_60m", "op": "gte", "value": 4},
+                    {"fact": "f.unlisted_risk_score", "op": "gt", "value": 90},
+                ]
+            },
+            "decision": "DECLINE",
+            "reason": "MILE_ACTIVITY",
+            "freeze": True,
+            "stop": "true",
+        },
+        {"id": "R-HEAL", "priority": 1, "enabled": True},
+    )
+    facts = [c["fact"] for c in healed["when"]["all"]]
+    assert facts == [
+        "txn.amount_pct_of_monthly_avg",
+        "f.failed_25m",
+        "f.senders_to_cp_60m",
+        "x.undefined",
+    ]
+    assert healed["then"] == {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": True}
+    assert healed["stop"] is True
+
+    # Disabled rules do not hit LLM
+    class BombLLM:
+        async def complete_json(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Disabled rule should not invoke LLM")
+
+    async def run_disabled() -> None:
+        comp = RuleCompiler(llm=BombLLM())  # type: ignore[arg-type]
+        res = await comp.compile_ruleset({
+            "version": "R-DIS",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [{"id": "R-OFF", "priority": 1, "enabled": False, "text": "anything"}],
+        })
+        assert res is not None and len(res) == 1 and res[0]["enabled"] is False
+
+    asyncio.run(run_disabled())
+
+    # SESSION_START seq != 1 rejected
+    with pytest.raises(ValidationError) as e:
+        validate_event({**_session_start(), "seq": 2}, lambda _: None)
+    assert e.value.code == "INVALID_FIELD"

@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 
-def _start_payload(sid: str, rules: list[dict[str, Any]], balance: int = 10000) -> dict[str, Any]:
+def _start_payload(sid: str, rules: list[dict[str, Any]], balance: int = 10000, gap_ms: int = 1500) -> dict[str, Any]:
     return {
         "session_id": sid,
         "seq": 1,
@@ -20,7 +20,7 @@ def _start_payload(sid: str, rules: list[dict[str, Any]], balance: int = 10000) 
             "night_start": "2026-12-10T22:00:00+06:00",
             "night_end": "2026-12-11T04:00:00+06:00",
             "hold_capacity_per_hour": 5,
-            "gap_timeout_ms": 1500,
+            "gap_timeout_ms": gap_ms,
             "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": balance}],
             "rules": {
                 "version": "R-LOAD",
@@ -69,17 +69,17 @@ async def run_load(base_url: str) -> int:
     latencies: list[float] = []
 
     async with httpx.AsyncClient(timeout=15.0) as client:
-        # 1. Concurrency test: 30 concurrent TRANSFERs of 1000 on balance 10000 -> 10 APPROVE, 20 INSUFFICIENT_FUNDS
-        sid_conc = f"LOAD-CONC-{uuid.uuid4().hex[:6]}"
-        r = await client.post(f"{base}/decide", json=_start_payload(sid_conc, [], balance=10000))
-        assert r.status_code == 200, f"Start failed: {r.status_code} {r.text}"
-
         async def post_timed(payload: dict[str, Any]) -> tuple[int, dict[str, Any], float]:
             t0 = time.monotonic()
             resp = await client.post(f"{base}/decide", json=payload)
             dt = time.monotonic() - t0
             latencies.append(dt)
             return resp.status_code, resp.json(), dt
+
+        # 1. Concurrency test: 30 concurrent TRANSFERs of 1000 on balance 10000 -> 10 APPROVE, 20 INSUFFICIENT_FUNDS
+        sid_conc = f"LOAD-CONC-{uuid.uuid4().hex[:6]}"
+        r = await client.post(f"{base}/decide", json=_start_payload(sid_conc, [], balance=10000))
+        assert r.status_code == 200, f"Start failed: {r.status_code} {r.text}"
 
         burst = await asyncio.gather(*(post_timed(_transfer_payload(sid_conc, s, 1000)) for s in range(2, 32)))
         approved = sum(1 for st, b, _ in burst if st == 200 and b["decision"] == "APPROVE")
@@ -94,14 +94,41 @@ async def run_load(base_url: str) -> int:
         assert all(b == bodies[0] for b in bodies), f"Duplicate mismatch: {bodies}"
         print("[Concurrent duplicates] 5 identical bodies OK")
 
-        # 3. 5 parallel isolated nights + 1 burst of 6 SESSION_STARTs with distinct rules
+        # 3. 5 parallel isolated nights
+        iso_sids = [f"LOAD-ISO-{uuid.uuid4().hex[:6]}-{i}" for i in range(5)]
+        await asyncio.gather(
+            *(client.post(f"{base}/decide", json=_start_payload(sid, [], balance=(i + 1) * 1000)) for i, sid in enumerate(iso_sids))
+        )
+        iso_res = await asyncio.gather(
+            *(post_timed(_transfer_payload(sid, 2, 1500)) for sid in iso_sids)
+        )
+        # i=0 (bal 1000) -> INSUFFICIENT_FUNDS; i=1..4 (bal 2000..5000) -> APPROVE
+        assert iso_res[0][1]["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+        assert all(iso_res[k][1]["decision"] == "APPROVE" for k in range(1, 5))
+        print("[5 Parallel Isolated Nights] OK")
+
+        # 4. Multi-gap skip (drop seq 2 and 4, send seq 3 and 5 concurrently)
+        sid_gap = f"LOAD-GAP-{uuid.uuid4().hex[:6]}"
+        await client.post(f"{base}/decide", json=_start_payload(sid_gap, [], balance=5000, gap_ms=1500))
+        t_gap0 = time.monotonic()
+        g3, g5 = await asyncio.gather(
+            post_timed(_transfer_payload(sid_gap, 3, 500)),
+            post_timed(_transfer_payload(sid_gap, 5, 500)),
+        )
+        gap_dt = time.monotonic() - t_gap0
+        assert g3[0] == 200 and g5[0] == 200 and g5[1]["balance_after"] == 4000
+        assert gap_dt < 2.2, f"Multi-gap took too long: {gap_dt:.2f}s"
+        print(f"[Multi-gap 3 & 5] drained in {gap_dt:.2f}s OK")
+
+        # 5. Burst of 6 simultaneous SESSION_STARTs with 3 distinct uncached rules each
+        tag = uuid.uuid4().hex[:4]
         rule_sets = [
             [
                 {
                     "id": f"R-B-{i}-1",
                     "priority": 10,
                     "enabled": True,
-                    "text": f"If the amount is {1000 + i * 100} Taka or more, decline it as card testing, and don't check any further rules.",
+                    "text": f"If the amount is {1000 + i * 100 + int(tag, 16) % 97} Taka or more, decline it as card testing, and don't check any further rules.",
                 },
                 {
                     "id": f"R-B-{i}-2",

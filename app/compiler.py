@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import logging
 import os
@@ -26,6 +27,55 @@ VALID_REASONS = {
     "CARD_TESTING",
     "DORMANT_REACTIVATION",
     "NONE",
+}
+
+MAX_BATCH_SIZE = 3
+
+EXACT_FACT_ALIASES: dict[str, str] = {
+    # Built-in prefix slips
+    "event.amount_pct_of_monthly_avg": "txn.amount_pct_of_monthly_avg",
+    "f.amount_pct_of_monthly_avg": "txn.amount_pct_of_monthly_avg",
+    "event.geo_is_home": "txn.geo_is_home",
+    "f.geo_is_home": "txn.geo_is_home",
+    "event.hour": "txn.hour",
+    "f.hour": "txn.hour",
+    "event.account.balance": "account.balance",
+    "f.account_balance": "account.balance",
+    "event.counterparty.is_new": "counterparty.is_new",
+    "f.counterparty_is_new": "counterparty.is_new",
+    "event.counterparty.first_seen_days": "counterparty.first_seen_days",
+    "event.counterparty.confirmed_fraud": "counterparty.confirmed_fraud",
+    "event.counterparty.mins_since_beneficiary_add": "counterparty.mins_since_beneficiary_add",
+    "f.mins_since_beneficiary_add": "counterparty.mins_since_beneficiary_add",
+    # Irregularly named defined feature windows
+    "f.card_5m": "f.card_cnt_5m",
+    "f.card_count_5m": "f.card_cnt_5m",
+    "f.card_txn_5m": "f.card_cnt_5m",
+    "f.card_10m": "f.card_count_10m",
+    "f.card_cnt_10m": "f.card_count_10m",
+    "f.card_txn_10m": "f.card_count_10m",
+    "f.card_15m": "f.card_txn_15m",
+    "f.card_cnt_15m": "f.card_txn_15m",
+    "f.card_count_15m": "f.card_txn_15m",
+    "f.card_cnt_30m": "f.card_30m",
+    "f.card_count_30m": "f.card_30m",
+    "f.card_txn_30m": "f.card_30m",
+    "f.failed_logins_25m": "f.failed_25m",
+    "f.fail_25m": "f.failed_25m",
+    "f.out_count_60m": "f.out_cnt_60m",
+    "f.out_60m": "f.out_cnt_60m",
+    "f.out_cnt_10m": "f.out_count_10m",
+    "f.out_cnt_15m": "f.out_count_15m",
+    "f.out_cnt_20m": "f.out_count_20m",
+    "f.out_cnt_25m": "f.out_count_25m",
+    "f.out_cnt_30m": "f.out_count_30m",
+    "f.cp_senders_15m": "f.senders_15m",
+    "f.senders_to_cp_15m": "f.senders_15m",
+    "f.payers_15m": "f.senders_15m",
+    "f.senders_30m": "f.cp_senders_30m",
+    "f.senders_to_cp_30m": "f.cp_senders_30m",
+    "f.payers_30m": "f.cp_senders_30m",
+    "f.cp_senders_60m": "f.senders_to_cp_60m",
 }
 
 
@@ -61,6 +111,7 @@ def _normalise_condition(cond: Any, depth: int = 0) -> dict[str, Any]:
     if not isinstance(fact, str) or not isinstance(op, str) or op not in VALID_OPS:
         raise ValueError(f"Invalid leaf fact/op: {fact!r}, {op!r}")
 
+    fact = EXACT_FACT_ALIASES.get(fact, fact)
     if not _is_allowed_fact(fact):
         fact = "x.undefined"
 
@@ -92,14 +143,34 @@ def normalise_compiled_rule(raw: Any, rule_meta: dict[str, Any]) -> dict[str, An
 
     then = raw.get("then")
     if not isinstance(then, dict):
-        raise ValueError("Missing then block")
+        if "decision" in raw and "reason" in raw:
+            then = {
+                "decision": raw.get("decision"),
+                "reason": raw.get("reason"),
+                "freeze": raw.get("freeze", False),
+            }
+        else:
+            raise ValueError("Missing then block")
+
     decision = then.get("decision")
+    if isinstance(decision, str) and decision not in VALID_DECISIONS:
+        matches = difflib.get_close_matches(decision.upper(), VALID_DECISIONS, n=1, cutoff=0.82)
+        if matches:
+            decision = matches[0]
+
     reason = then.get("reason")
+    if isinstance(reason, str) and reason not in VALID_REASONS:
+        matches = difflib.get_close_matches(reason.upper(), VALID_REASONS, n=1, cutoff=0.82)
+        if matches:
+            reason = matches[0]
+
     if decision not in VALID_DECISIONS or reason not in VALID_REASONS:
         raise ValueError(f"Invalid then decision/reason: {decision!r}, {reason!r}")
 
     freeze = bool(then.get("freeze", False)) if decision == "DECLINE" else False
     stop = raw.get("stop")
+    if isinstance(stop, str) and stop.lower() in ("true", "false"):
+        stop = stop.lower() == "true"
     if not isinstance(stop, bool):
         raise ValueError(f"stop must be boolean, got {stop!r}")
 
@@ -144,11 +215,66 @@ def semantic_signature(compiled: dict[str, Any]) -> str:
     return json.dumps(sig_obj, sort_keys=True, ensure_ascii=False)
 
 
+def _with_meta(base: dict[str, Any], rule_meta: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": rule_meta["id"],
+        "priority": rule_meta["priority"],
+        "enabled": rule_meta["enabled"],
+        "when": base["when"],
+        "then": base["then"],
+        "stop": base["stop"],
+    }
+
+
 class RuleCompiler:
     def __init__(self, llm: Optional[LLMClient] = None) -> None:
         self.llm = llm or LLMClient()
         self.cache: dict[str, dict[str, Any]] = {}
-        self.inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
+        self.inflight: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.last_batch_stats: list[tuple[str, int, int]] = []
+
+    async def _call_batch_llm(
+        self,
+        rules: list[dict[str, Any]],
+        deadline: float,
+        preferred_pair_idx: int = 0,
+    ) -> tuple[dict[str, dict[str, Any]], int, str, int]:
+        lines = ["Compile every <RULE> below into the {\"rules\":[...]} JSON object."]
+        for r in rules:
+            lines.append(f'<RULE id="{r["id"]}">{r["text"]}</RULE>')
+        user_msg = "\n".join(lines)
+        max_tokens = 700 + 400 * len(rules)
+
+        res = await self.llm.complete_json(
+            SYSTEM_PROMPT,
+            user_msg,
+            deadline=deadline,
+            preferred_pair_idx=preferred_pair_idx,
+            max_tokens=max_tokens,
+        )
+        parsed = json.loads(res.content)
+        raw_list = parsed.get("rules") if isinstance(parsed, dict) else None
+        if not isinstance(raw_list, list):
+            # Support single-rule direct object fallback if n==1
+            if len(rules) == 1 and isinstance(parsed, dict) and "when" in parsed:
+                raw_list = [{"id": rules[0]["id"], **parsed}]
+            else:
+                raise ValueError("Batch output missing 'rules' array")
+
+        by_id: dict[str, dict[str, Any]] = {}
+        meta_by_id = {r["id"]: r for r in rules}
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                continue
+            rid = item.get("id")
+            if rid not in meta_by_id and len(rules) == 1 and idx == 0:
+                rid = rules[0]["id"]
+            if rid in meta_by_id:
+                try:
+                    by_id[rid] = normalise_compiled_rule(item, meta_by_id[rid])
+                except Exception as exc:
+                    logger.warning("Failed normalising rule %s in batch: %s", rid, exc)
+        return by_id, res.prompt_tokens, res.model, res.latency_ms
 
     async def _single_compile_attempt(
         self,
@@ -156,67 +282,25 @@ class RuleCompiler:
         deadline: float,
         preferred_pair_idx: int = 0,
     ) -> dict[str, Any]:
-        user_msg = (
-            "Compile the fraud rule delimited by <RULE> tags into JSON.\n"
-            "<RULE>\n"
-            f"{rule_meta['text']}\n"
-            "</RULE>"
-        )
         last_err: Optional[Exception] = None
         for attempt in range(2):
             if deadline - time.monotonic() <= 0.25:
                 break
-            res = await self.llm.complete_json(
-                SYSTEM_PROMPT,
-                user_msg,
-                deadline=deadline,
-                preferred_pair_idx=preferred_pair_idx + attempt,
-            )
             try:
-                parsed = json.loads(res.content)
-                compiled = normalise_compiled_rule(parsed, rule_meta)
-                return compiled
+                by_id, _, _, _ = await self._call_batch_llm(
+                    [rule_meta],
+                    deadline=deadline,
+                    preferred_pair_idx=preferred_pair_idx + attempt,
+                )
+                if rule_meta["id"] in by_id:
+                    return by_id[rule_meta["id"]]
+                last_err = ValueError("Rule id missing from single-rule response")
             except Exception as exc:
-                logger.warning("Invalid compiled JSON on attempt %d from %s: %s", attempt + 1, res.model, exc)
+                logger.warning("Single compile attempt %d failed for %s: %s", attempt + 1, rule_meta["id"], exc)
                 last_err = exc
-        raise RuntimeError(f"Failed to produce valid rule JSON: {last_err}")
+        raise RuntimeError(f"Failed to compile rule {rule_meta['id']}: {last_err}")
 
-    async def compile_rule_text(self, rule_meta: dict[str, Any], deadline: float) -> dict[str, Any]:
-        text = rule_meta["text"]
-        cached = self.cache.get(text)
-        if cached is not None:
-            return {
-                "id": rule_meta["id"],
-                "priority": rule_meta["priority"],
-                "enabled": rule_meta["enabled"],
-                "when": cached["when"],
-                "then": cached["then"],
-                "stop": cached["stop"],
-            }
-
-        task = self.inflight.get(text)
-        created = False
-        if task is None:
-            votes = max(1, int(os.getenv("LLM_VOTES", "1")))
-            task = asyncio.create_task(self._compile_uncached(rule_meta, deadline, votes))
-            self.inflight[text] = task
-            created = True
-
-        try:
-            base = await asyncio.shield(task)
-            return {
-                "id": rule_meta["id"],
-                "priority": rule_meta["priority"],
-                "enabled": rule_meta["enabled"],
-                "when": base["when"],
-                "then": base["then"],
-                "stop": base["stop"],
-            }
-        finally:
-            if created:
-                self.inflight.pop(text, None)
-
-    async def _compile_uncached(
+    async def _compile_single_uncached(
         self,
         rule_meta: dict[str, Any],
         deadline: float,
@@ -227,58 +311,169 @@ class RuleCompiler:
             self.cache[rule_meta["text"]] = compiled
             return compiled
 
-        # 2-call agreement with optional 3rd tie-breaker
         r1, r2 = await asyncio.gather(
             self._single_compile_attempt(rule_meta, deadline, preferred_pair_idx=0),
             self._single_compile_attempt(rule_meta, deadline, preferred_pair_idx=1),
             return_exceptions=True,
         )
-        valid: list[dict[str, Any]] = []
-        for r in (r1, r2):
-            if isinstance(r, dict):
-                valid.append(r)
-
+        valid = [r for r in (r1, r2) if isinstance(r, dict)]
         if not valid:
             raise RuntimeError(f"Both parallel compile calls failed: {r1}, {r2}")
         if len(valid) == 1:
             self.cache[rule_meta["text"]] = valid[0]
             return valid[0]
 
-        s1 = semantic_signature(valid[0])
-        s2 = semantic_signature(valid[1])
-        if s1 == s2:
+        if semantic_signature(valid[0]) == semantic_signature(valid[1]):
             self.cache[rule_meta["text"]] = valid[0]
             return valid[0]
 
-        # Disagreement: try 3rd call if budget permits
         if deadline - time.monotonic() > 1.2:
             try:
-                r3 = await self._single_compile_attempt(rule_meta, deadline, preferred_pair_idx=2)
-                valid.append(r3)
+                valid.append(await self._single_compile_attempt(rule_meta, deadline, preferred_pair_idx=2))
             except Exception:
                 pass
 
         sigs = [semantic_signature(v) for v in valid]
-        counts = Counter(sigs)
-        best_sig, best_cnt = counts.most_common(1)[0]
-        if best_cnt == 1:
-            logger.warning("No majority for rule %s; using first valid compilation", rule_meta["id"])
+        best_sig, _ = Counter(sigs).most_common(1)[0]
         chosen = next(v for v, s in zip(valid, sigs) if s == best_sig)
         self.cache[rule_meta["text"]] = chosen
         return chosen
+
+    async def compile_rule_text(self, rule_meta: dict[str, Any], deadline: float) -> dict[str, Any]:
+        text = rule_meta["text"]
+        cached = self.cache.get(text)
+        if cached is not None:
+            return _with_meta(cached, rule_meta)
+
+        fut = self.inflight.get(text)
+        if fut is not None:
+            base = await asyncio.shield(fut)
+            return _with_meta(base, rule_meta)
+
+        loop = asyncio.get_running_loop()
+        new_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self.inflight[text] = new_fut
+        try:
+            votes = max(1, int(os.getenv("LLM_VOTES", "1")))
+            base = await self._compile_single_uncached(rule_meta, deadline, votes)
+            if not new_fut.done():
+                new_fut.set_result(base)
+            return _with_meta(base, rule_meta)
+        except Exception as exc:
+            if not new_fut.done():
+                new_fut.set_exception(exc)
+            raise
+        finally:
+            if self.inflight.get(text) is new_fut:
+                self.inflight.pop(text, None)
 
     async def compile_ruleset(self, ruleset: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
         rules = ruleset.get("rules", [])
         if not rules:
             return []
 
-        deadline = time.monotonic() + 6.5
+        deadline = time.monotonic() + 7.0
+        results_by_idx: dict[int, dict[str, Any]] = {}
+        wait_inflight: list[tuple[int, dict[str, Any], asyncio.Future[dict[str, Any]]]] = []
+        to_batch: list[tuple[int, dict[str, Any]]] = []
+        seen_texts_in_batch: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        loop = asyncio.get_running_loop()
+
+        for idx, r in enumerate(rules):
+            if r.get("enabled") is False:
+                results_by_idx[idx] = {
+                    "id": r["id"],
+                    "priority": r["priority"],
+                    "enabled": False,
+                    "when": {"all": []},
+                    "then": {"decision": "APPROVE", "reason": "NONE", "freeze": False},
+                    "stop": False,
+                }
+                continue
+            text = r["text"]
+            cached = self.cache.get(text)
+            if cached is not None:
+                results_by_idx[idx] = _with_meta(cached, r)
+                continue
+            existing_fut = self.inflight.get(text)
+            if existing_fut is not None:
+                wait_inflight.append((idx, r, existing_fut))
+                continue
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self.inflight[text] = fut
+            seen_texts_in_batch[text] = fut
+            to_batch.append((idx, r))
+
+        self.last_batch_stats = []
         try:
-            compiled = await asyncio.wait_for(
-                asyncio.gather(*(self.compile_rule_text(r, deadline) for r in rules)),
-                timeout=6.5,
-            )
-            return list(compiled)
+            if to_batch:
+                batch_rules = [r for _, r in to_batch]
+                votes = max(1, int(os.getenv("LLM_VOTES", "1")))
+                batch_compiled: dict[str, dict[str, Any]] = {}
+
+                if len(batch_rules) > 1 or votes <= 1:
+                    chunks = [
+                        batch_rules[i : i + MAX_BATCH_SIZE]
+                        for i in range(0, len(batch_rules), MAX_BATCH_SIZE)
+                    ]
+                    chunk_results = await asyncio.gather(
+                        *(
+                            self._call_batch_llm(chunk, deadline=deadline, preferred_pair_idx=chunk_idx)
+                            for chunk_idx, chunk in enumerate(chunks)
+                        ),
+                        return_exceptions=True,
+                    )
+                    for chunk_idx, cr in enumerate(chunk_results):
+                        if isinstance(cr, Exception):
+                            logger.warning("Batch chunk %d failed, falling back per rule: %s", chunk_idx, cr)
+                        else:
+                            chunk_by_id, ptok, model_used, lat_ms = cr
+                            batch_compiled.update(chunk_by_id)
+                            self.last_batch_stats.append((model_used, ptok, lat_ms))
+
+                missing: list[tuple[int, dict[str, Any]]] = []
+                for idx, r in to_batch:
+                    comp = batch_compiled.get(r["id"])
+                    if comp is not None:
+                        self.cache[r["text"]] = comp
+                        results_by_idx[idx] = _with_meta(comp, r)
+                        fut = seen_texts_in_batch[r["text"]]
+                        if not fut.done():
+                            fut.set_result(comp)
+                    else:
+                        missing.append((idx, r))
+
+                if missing:
+                    async def _compile_missing(i: int, rm: dict[str, Any]) -> None:
+                        base = await self._compile_single_uncached(rm, deadline, votes)
+                        results_by_idx[i] = _with_meta(base, rm)
+                        f = seen_texts_in_batch[rm["text"]]
+                        if not f.done():
+                            f.set_result(base)
+
+                    await asyncio.wait_for(
+                        asyncio.gather(*(_compile_missing(i, rm) for i, rm in missing)),
+                        timeout=max(0.2, deadline - time.monotonic()),
+                    )
+
+            if wait_inflight:
+                async def _await_one(i: int, rm: dict[str, Any], f: asyncio.Future[dict[str, Any]]) -> None:
+                    base = await asyncio.shield(f)
+                    results_by_idx[i] = _with_meta(base, rm)
+
+                await asyncio.wait_for(
+                    asyncio.gather(*(_await_one(i, rm, f) for i, rm, f in wait_inflight)),
+                    timeout=max(0.2, deadline - time.monotonic()),
+                )
+
+            return [results_by_idx[i] for i in range(len(rules))]
         except Exception as exc:
             logger.error("Ruleset compilation failed (version=%s): %s", ruleset.get("version"), exc)
+            for text, fut in seen_texts_in_batch.items():
+                if not fut.done():
+                    fut.set_exception(exc)
             return None
+        finally:
+            for text, fut in seen_texts_in_batch.items():
+                if self.inflight.get(text) is fut:
+                    self.inflight.pop(text, None)
