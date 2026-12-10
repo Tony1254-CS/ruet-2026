@@ -266,17 +266,25 @@ def validate_event(
         end_seq: Optional[int] = raw_info.get("end_seq")
         if end_seq is not None and seq > end_seq:
             raise ValidationError(400, "INVALID_FIELD")
+        known = raw_info.get("known_seqs", set())
+        is_given_up_fn = raw_info.get("is_given_up")
+        was_given_up = (
+            bool(is_given_up_fn(seq))
+            if callable(is_given_up_fn)
+            else seq in raw_info.get("given_up", set())
+        )
+        next_seq = raw_info.get("next_seq", 1)
         if event_type == "SESSION_START" and seq != 1:
-            known = raw_info.get("known_seqs", set())
-            is_given_up_fn = raw_info.get("is_given_up")
-            was_given_up = (
-                bool(is_given_up_fn(seq))
-                if callable(is_given_up_fn)
-                else seq in raw_info.get("given_up", set())
-            )
-            next_seq = raw_info.get("next_seq", 1)
             if seq not in known and not was_given_up and seq >= next_seq:
                 raise ValidationError(400, "INVALID_FIELD")
+        ts_by_seq = raw_info.get("ts_by_seq")
+        if ts_by_seq and seq not in known and not was_given_up and seq >= next_seq:
+            cur_ep = int(ts_dt.timestamp())
+            for other_seq, other_ep in ts_by_seq.items():
+                if other_seq < seq and other_ep > cur_ep:
+                    raise ValidationError(400, "INVALID_FIELD")
+                if other_seq > seq and other_ep < cur_ep:
+                    raise ValidationError(400, "INVALID_FIELD")
     else:
         owners = None
         account_set = raw_info

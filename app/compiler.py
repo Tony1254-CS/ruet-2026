@@ -85,10 +85,8 @@ EXACT_FACT_ALIASES: dict[str, str] = {
     "f.out_txns_30m": "f.out_count_30m",
     "f.cp_senders_15m": "f.senders_15m",
     "f.senders_to_cp_15m": "f.senders_15m",
-    "f.payers_15m": "f.senders_15m",
     "f.senders_30m": "f.cp_senders_30m",
     "f.senders_to_cp_30m": "f.cp_senders_30m",
-    "f.payers_30m": "f.cp_senders_30m",
     "f.cp_senders_60m": "f.senders_to_cp_60m",
     "f.senders_60m": "f.senders_to_cp_60m",
     "f.senders_to_cp_60m_inc": "f.senders_to_cp_60m",
@@ -214,9 +212,10 @@ def _verify_and_heal_rule(compiled: dict[str, Any], rule_text: str) -> dict[str,
                         if item not in rule_text and norm_item not in quoted_norm:
                             raise ValueError(f"Hallucinated contains_any string {item!r} not found in rule text")
                 elif op in ("eq", "neq", "in", "not_in") and fact in _NON_ENUM_STRING_FACTS:
+                    nfc_rule_text = unicodedata.normalize("NFC", rule_text)
                     items = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
                     for item in items:
-                        if isinstance(item, str) and item not in rule_text:
+                        if isinstance(item, str) and item not in rule_text and unicodedata.normalize("NFC", item) not in nfc_rule_text:
                             raise ValueError(f"Corrupted quoted string {item!r} for {fact} not found in rule text")
 
     return compiled

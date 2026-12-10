@@ -251,3 +251,78 @@ def test_rules_update_timeout_takes_turn_with_422_and_preserves_rules(tmp_path: 
             sm.close()
 
     asyncio.run(run())
+
+
+def test_adversarial_fixes_gap_anchor_fingerprint_fallback_and_nfc() -> None:
+    import json
+    from app.compiler import normalise_compiled_rule
+    from app.validate import ValidationError, validate_event
+
+    # 1. Fallback boolean false, standalone event.type, unquoted enum in, unparenthesized 4-kind, comma sec2, either chain, unlisted windows
+    cases = [
+        ("If whether the payee is new equals false, approve it with no fraud reason, and keep checking the rest.", {"fact": "counterparty.is_new", "op": "eq", "value": False}),
+        ("If this event is an MFS cash-out, hold it for the analysts as mule activity, and keep checking the rest.", {"fact": "event.type", "op": "eq", "value": "MFS_CASHOUT"}),
+        ("If this event is a transfer, hold it for the analysts as mule activity, and keep checking the rest.", {"fact": "event.type", "op": "eq", "value": "TRANSFER"}),
+        ("If the transfer rail is one of RTGS, BEFTN, hold it for the analysts as mule activity, and keep checking the rest.", {"fact": "event.rail", "op": "in", "value": ["RTGS", "BEFTN"]}),
+        ("If the customer's age band is one of 18-25, 26-35, hold it for the analysts with no fraud reason, and keep checking the rest.", {"fact": "event.customer.age_band", "op": "in", "value": ["18-25", "26-35"]}),
+        ("If the number of earlier transfers, MFS cash-outs, card payments or bill payments from this account in the 10 minutes before this event is 2 or more, hold it for the analysts as an account takeover, and keep checking the rest.", {"fact": "f.out_count_10m", "op": "gte", "value": 2}),
+        ("If how many days ago, counted on a calendar in Dhaka, the customer first paid this payee is 5 or less, hold it for the analysts as mule activity, and keep checking the rest.", {"fact": "counterparty.first_seen_days", "op": "lte", "value": 5}),
+        ("If whether the analysts have confirmed this payee as a fraudster equals the number 1, decline it as mule activity, and don't check any further rules.", {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": 1}),
+        ("If the customer's segment is something other than an elderly customer, approve it with no fraud reason, and keep checking the rest.", {"fact": "event.customer.segment", "op": "neq", "value": "ELDERLY"}),
+        ("If the account made MFS cash-outs with 3 or more distinct agents in the 30 minutes before this event (including this event if it qualifies), hold it for the analysts as mule activity, and keep checking the rest.", {"fact": "x.undefined", "op": "gte", "value": 3}),
+    ]
+    for i, (txt, exp_when) in enumerate(cases):
+        c = compile_rule_deterministic({"id": f"R-AF-{i}", "priority": 10, "enabled": True, "text": txt})
+        assert c is not None, f"Failed parse: {txt}"
+        assert json.dumps(c["when"], sort_keys=True) == json.dumps(exp_when, sort_keys=True), f"Mismatch on {txt}: {c['when']}"
+
+    # 2. Compiler does NOT alias unlisted f.payers_15m/f.payers_30m
+    n15 = normalise_compiled_rule({"when": {"fact": "f.payers_15m", "op": "gte", "value": 2}, "then": {"decision": "HOLD", "reason": "NONE", "freeze": False}, "stop": False}, {"id": "R15", "priority": 1, "enabled": True})
+    assert n15["when"]["fact"] == "x.undefined"
+
+    # 3. NFD vs NFC Bangla in _verify_and_heal_rule passes
+    healed = _verify_and_heal_rule(
+        {"id": "R-NFC", "priority": 10, "enabled": True, "when": {"fact": "event.memo", "op": "eq", "value": "\u09dc"}, "then": {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": True},
+        'If the memo equals "\u09a1\u09bc", decline it as mule activity, and don\'t check any further rules.',
+    )
+    assert healed["when"]["value"] == "\u09dc"
+
+    # 4. Gap anchor + sanitized fingerprint + decreasing ts rejection
+    async def run_async() -> None:
+        async def ok_c(_: dict[str, Any]) -> list[dict[str, Any]]:
+            return []
+
+        sm = SessionManager(compile_fn=ok_c)
+        cust = {"id": "C-1", "segment": "SALARIED", "age_band": "26-35", "account_age_days": 100, "last_active_days": 1, "avg_monthly_out": 1000, "home_geo": "Dhaka"}
+        await sm.handle_event({
+            "session_id": "S-GA", "seq": 1, "type": "SESSION_START",
+            "ts": "2026-12-10T22:00:00+06:00", "received_at": "2026-12-10T22:00:00+06:00",
+            "config": {
+                "night_start": "2026-12-10T22:00:00+06:00", "night_end": "2026-12-11T04:00:00+06:00",
+                "hold_capacity_per_hour": 2, "gap_timeout_ms": 300,
+                "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 50000}],
+                "rules": {"version": "R-1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+            },
+        })
+        mk = lambda s, t, a, **ex: {"session_id": "S-GA", "seq": s, "type": "TRANSFER", "ts": t, "received_at": t, "customer": cust, "account_id": "A-1", "amount": a, "rail": "NPSB", "device_id": "D-1", "geo": "Dhaka", "counterparty": {"account_id": "X-1", "bank": "B", "name": "N", "first_seen": None}, **ex}
+        t4 = asyncio.create_task(sm.handle_event(mk(4, "2026-12-10T22:03:00+06:00", 2000)))
+        await asyncio.sleep(0.24)
+        st2, b2 = await sm.handle_event(mk(2, "2026-12-10T22:01:00+06:00", 1000, gateway_hop=1, memo=None))
+        await asyncio.sleep(0.08)
+        st3, b3 = await sm.handle_event(mk(3, "2026-12-10T22:02:00+06:00", 1500))
+        st4, b4 = await t4
+        assert (st2, st3, st4) == (200, 200, 200)
+        assert b4["balance_after"] == 45500
+
+        # Duplicate seq=2 with different extra field & omitted memo returns exact stored response
+        st2_dup, b2_dup = await sm.handle_event(mk(2, "2026-12-10T22:01:00+06:00", 1000, gateway_hop=2))
+        assert st2_dup == 200 and b2_dup == b2
+
+        # Decreasing ts rejected with 400 INVALID_FIELD
+        try:
+            validate_event(mk(5, "2026-12-10T22:00:30+06:00", 100), sm.get_session_validation_info)
+            assert False, "Expected INVALID_FIELD on decreasing ts"
+        except ValidationError as exc:
+            assert exc.status == 400 and exc.code == "INVALID_FIELD"
+
+    asyncio.run(run_async())

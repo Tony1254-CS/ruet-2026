@@ -83,6 +83,7 @@ class Session:
     gap_timer: Optional[asyncio.TimerHandle] = None
     draining: bool = False
     last_touch: float = field(default_factory=time.monotonic)
+    gap_anchor: float = 0.0
 
     @property
     def given_up(self) -> _GivenUpView:
@@ -109,7 +110,7 @@ class SessionManager:
         self,
         compile_fn: CompileFn,
         db_path: Optional[Path] = None,
-        request_timeout_s: float = 7.3,
+        request_timeout_s: float = 7.7,
     ) -> None:
         self.sessions: dict[str, Session] = {}
         self.compile_fn = compile_fn
@@ -308,12 +309,17 @@ class SessionManager:
         queued_ends = [p.seq for p in sess.pending.values() if not p.aborted and p.payload["type"] == "SESSION_END"]
         candidates = ([sess.end_seq] if sess.end_seq is not None else []) + queued_ends
         effective_end = min(candidates) if candidates else None
+        ts_by_seq = {s: parse_ts_epoch(ev["ts"]) for s, ev in sess.events_by_seq.items()}
+        for s, p in sess.pending.items():
+            if not p.aborted:
+                ts_by_seq[s] = parse_ts_epoch(p.payload["ts"])
         return {
             "owners": sess.account_owners,
             "next_seq": sess.next_seq,
             "known_seqs": set(sess.responses.keys()) | set(sess.pending.keys()),
             "is_given_up": sess.is_given_up,
             "end_seq": effective_end,
+            "ts_by_seq": ts_by_seq,
         }
 
     def _create_session(self, payload: dict[str, Any]) -> Session:
@@ -346,7 +352,8 @@ class SessionManager:
             return
         loop = asyncio.get_running_loop()
         earliest_arrived = min(p.arrived_at for p in sess.pending.values())
-        elapsed_s = time.monotonic() - earliest_arrived
+        anchor = max(earliest_arrived, sess.gap_anchor)
+        elapsed_s = max(0.0, time.monotonic() - anchor)
         delay_s = max(0.05, (sess.gap_timeout_ms / 1000.0) - elapsed_s)
         sess.gap_timer = loop.call_later(delay_s, lambda: asyncio.create_task(self._on_gap_timeout(sess)))
 
@@ -439,16 +446,18 @@ class SessionManager:
                     sess.pending.pop(item.seq, None)
                     break
 
+                now_mono = time.monotonic()
                 if item.payload["type"] in ("SESSION_START", "RULES_UPDATE"):
-                    compile_dt = time.monotonic() - t_before
+                    compile_dt = now_mono - t_before
                     if compile_dt > 0:
                         for p in sess.pending.values():
                             if p.seq != item.seq:
-                                p.arrived_at += compile_dt
+                                p.arrived_at = min(now_mono, p.arrived_at + compile_dt)
 
                 sess.pending.pop(item.seq, None)
                 sess.responses[item.seq] = (status, body, item.fp)
                 sess.next_seq += 1
+                sess.gap_anchor = max(sess.gap_anchor, min(now_mono, item.arrived_at))
 
                 if item.payload["type"] == "SESSION_END":
                     sess.end_seq = item.seq
@@ -491,7 +500,21 @@ class SessionManager:
                 try:
                     return await asyncio.wait_for(asyncio.shield(item.future), timeout=0.5)
                 except asyncio.TimeoutError:
-                    pass
+                    item.aborted = True
+                    sess.pending.pop(item.seq, None)
+                    status, body = 422, {"error": "COMPILATION_FAILED"}
+                    sess.events_by_seq[item.seq] = item.payload
+                    sess.history.append((parse_ts_epoch(item.payload["ts"]), item.payload))
+                    sess.responses[item.seq] = (status, body, item.fp)
+                    sess.next_seq += 1
+                    sess.gap_anchor = max(sess.gap_anchor, min(time.monotonic(), item.arrived_at))
+                    self._save_committed_event(sess, item.seq, item.payload, status, body, item.fp)
+                    if not item.future.done():
+                        item.future.set_result((status, body))
+                    sess.draining = False
+                    if sess.pending:
+                        asyncio.create_task(self._drain(sess))
+                    return status, body
             item.waiters -= 1
             if item.waiters <= 0 and not item.future.done() and not item.started:
                 item.aborted = True
@@ -507,15 +530,16 @@ class SessionManager:
             raise
 
     async def handle_event(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        session_id = payload["session_id"]
-        seq = payload["seq"]
-        etype = payload["type"]
-        fp = event_fingerprint(payload)
+        clean_payload = sanitize_event(payload)
+        session_id = clean_payload["session_id"]
+        seq = clean_payload["seq"]
+        etype = clean_payload["type"]
+        fp = event_fingerprint(clean_payload)
 
         sess = self.sessions.get(session_id)
         if sess is None:
             # Must be SESSION_START (validation already checked UNKNOWN_SESSION)
-            sess = self._create_session(payload)
+            sess = self._create_session(clean_payload)
         sess.last_touch = time.monotonic()
 
         if seq in sess.responses:
@@ -534,7 +558,6 @@ class SessionManager:
         if sess.is_given_up(seq) or seq < sess.next_seq:
             raise ValidationError(409, "STALE_SEQ")
 
-        clean_payload = sanitize_event(payload)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
         compile_task: Optional[asyncio.Task[Optional[list[dict[str, Any]]]]] = None

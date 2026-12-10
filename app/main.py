@@ -94,8 +94,6 @@ async def decide(request: Request) -> JSONResponse:
         return JSONResponse(status_code=exc.status, content={"error": exc.code})
     except asyncio.TimeoutError:
         logger.error("Timeout waiting for seq=%s in session=%s", payload.get("seq"), payload.get("session_id"))
-        if payload.get("type") in ("SESSION_START", "RULES_UPDATE"):
-            return JSONResponse(status_code=422, content={"error": "COMPILATION_FAILED"})
         return JSONResponse(status_code=504, content={"error": "TIMEOUT"})
     except Exception as exc:
         logger.exception("Unexpected error in /decide: %s", exc)

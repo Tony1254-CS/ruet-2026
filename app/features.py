@@ -570,7 +570,7 @@ def compute_feature(
 
     for past_epoch, past_ev in reversed(history):
         if min_epoch is not None and past_epoch < min_epoch:
-            break
+            continue
         if past_epoch > cur_epoch:
             continue
         if past_ev["type"] not in spec.event_types:

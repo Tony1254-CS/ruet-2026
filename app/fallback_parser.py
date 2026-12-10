@@ -34,6 +34,7 @@ def _extract_outcome(text: str) -> Optional[tuple[str, str, bool, bool]]:
     masked, _, _ = _mask(text)
     low = masked.lower().replace("\u2019", "'")
     low_d = re.sub(r"\b(?:these|those|things|following)\s+(?:all\s+)?holds?\b", " ", low)
+    low_d = re.sub(r"\b(?:both\s+|all\s+|two\s+|three\s+)?conditions?\s+(?:below\s+|above\s+)?holds?\b", " ", low_d)
     low_d = re.sub(r"\bholds?\s*:", " ", low_d)
 
     found = set(re.findall(r"\b(approve|hold|decline)\s+it\b", low_d))
@@ -136,6 +137,32 @@ def _extract_condition_text(masked: str) -> str:
     return s.strip(" .,;")
 
 
+_UNQUOTED_ENUM_RE = re.compile(
+    r"\b(?:RTGS|BEFTN|NPSB|INTERNAL|18-25|26-35|36-45|46-59|60\+|"
+    r"STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL|"
+    r"ONLINE|POS|FRAUD|LEGIT|true|false)\b",
+    re.I,
+)
+
+
+def _extract_unquoted_list_items(rhs: str) -> list[Any]:
+    out: list[Any] = []
+    for tok in _UNQUOTED_ENUM_RE.findall(rhs):
+        tlow = tok.lower()
+        if tlow == "true":
+            out.append(True)
+        elif tlow == "false":
+            out.append(False)
+        else:
+            out.append(tok.upper())
+    return out
+
+
+def _win_ok(low_s: str, expected_w: int) -> bool:
+    m = re.search(r"in the (\d+) minutes", low_s)
+    return m is None or int(m.group(1)) == expected_w
+
+
 def _extract_op_val(clause: str, quotes: list[str], default_bool: Optional[bool] = None) -> tuple[str, Any]:
     low = clause.lower()
     if "is missing or null" in low:
@@ -152,6 +179,9 @@ def _extract_op_val(clause: str, quotes: list[str], default_bool: Optional[bool]
         qvals = _extract_quotes_in(rhs, quotes)
         if qvals:
             return "not_in", qvals
+        evals = _extract_unquoted_list_items(rhs)
+        if evals:
+            return "not_in", evals
         return "not_in", [int(n) for n in re.findall(r"-?\d+", rhs)]
 
     m = re.search(r"is one of(?:\s+these)?(?:\s*:\s*|\s+)(.+)$", clause, re.I)
@@ -162,6 +192,9 @@ def _extract_op_val(clause: str, quotes: list[str], default_bool: Optional[bool]
         qvals = _extract_quotes_in(rhs, quotes)
         if qvals:
             return "in", qvals
+        evals = _extract_unquoted_list_items(rhs)
+        if evals:
+            return "in", evals
         return "in", [int(n) for n in re.findall(r"-?\d+", rhs)]
 
     # Typed mismatch literals
@@ -218,6 +251,12 @@ def _extract_op_val(clause: str, quotes: list[str], default_bool: Optional[bool]
     qvals = _extract_quotes_in(cleaned, quotes)
     if qvals:
         return "eq", qvals[-1]
+    if re.search(r"\b(?:equals|equal to|is)\s+false\b", clow):
+        return "eq", False
+    if re.search(r"\b(?:equals|equal to|is)\s+true\b", clow):
+        return "eq", True
+    if re.search(r"\b(?:equals|equal to|is)\s+null\b", clow):
+        return "eq", None
     if default_bool is not None:
         return "eq", default_bool
     nums = re.findall(r"-?\d+", cleaned)
@@ -250,6 +289,17 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         return {"fact": "event.customer.age_band", "op": op, "value": val}
 
     if "segment" in clow:
+        for seg_phrase, seg_val in (
+            ("elderly customer", "ELDERLY"),
+            ("student customer", "STUDENT"),
+            ("salaried customer", "SALARIED"),
+            ("business customer", "BUSINESS"),
+            ("expat family customer", "EXPAT_FAMILY"),
+            ("general customer", "GENERAL"),
+        ):
+            if seg_phrase in low:
+                op = "neq" if ("is not equal to" in low or "something other than" in low) else "eq"
+                return {"fact": "event.customer.segment", "op": op, "value": seg_val}
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.customer.segment", "op": op, "value": val}
 
@@ -262,7 +312,8 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         ("general customer", "GENERAL"),
     ):
         if seg_phrase in low:
-            return {"fact": "event.customer.segment", "op": "eq", "value": seg_val}
+            op = "neq" if ("is not equal to" in low or "something other than" in low) else "eq"
+            return {"fact": "event.customer.segment", "op": op, "value": seg_val}
 
     if "last active" in low and "days" in low:
         op, val = _extract_op_val(clause, quotes)
@@ -330,24 +381,33 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
 
     if "memo" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "event.memo", "op": op, "value": val}
+        leaf = {"fact": "event.memo", "op": op, "value": val}
+        if "card payment" in clow:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "CARD_TXN"}, leaf]}
+        if "mfs cash-out" in clow:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "MFS_CASHOUT"}, leaf]}
+        if "bill payment" in clow:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "BILL_PAY"}, leaf]}
+        if "it's a transfer" in clow or "it is a transfer" in clow or "this is a transfer" in clow:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "TRANSFER"}, leaf]}
+        return leaf
 
     # --- Device features ---
     if "this device" in low or "the device" in low:
         if "distinct customers" in low:
             op, val = _extract_op_val(clause, quotes)
-            return {"fact": "f.dev_people_60m", "op": op, "value": val}
+            return {"fact": "f.dev_people_60m" if _win_ok(low, 60) else "x.undefined", "op": op, "value": val}
         if "10000" in low:
             cleaned = re.sub(r"of 10000\s*taka or more", "", clause, flags=re.I)
             op, val = _extract_op_val(cleaned, quotes)
-            return {"fact": "f.dev_big_60m", "op": op, "value": val}
+            return {"fact": "f.dev_big_60m" if _win_ok(low, 60) else "x.undefined", "op": op, "value": val}
         if "failed" in low:
             op, val = _extract_op_val(clause, quotes)
-            return {"fact": "f.dev_fail_30m", "op": op, "value": val}
+            return {"fact": "f.dev_fail_30m" if _win_ok(low, 30) else "x.undefined", "op": op, "value": val}
 
     if "distinct devices" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "f.devices_60m", "op": op, "value": val}
+        return {"fact": "f.devices_60m" if _win_ok(low, 60) else "x.undefined", "op": op, "value": val}
 
     # --- Login features ---
     if "successful login" in low and "minutes" in low:
@@ -371,7 +431,8 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
 
     # --- Counterparty & payee sender features ---
     if "confirmed this payee as a fraudster" in low or "confirmed_fraud" in low:
-        return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
+        op, val = _extract_op_val(clause, quotes, default_bool=True)
+        return {"fact": "counterparty.confirmed_fraud", "op": op, "value": val}
 
     if "added this payee as a beneficiary" in low:
         op, val = _extract_op_val(clause, quotes)
@@ -382,11 +443,12 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
     ):
         m_win = re.search(r"in the (\d+) minutes", low)
         w = int(m_win.group(1)) if m_win else 0
-        inc = "including this" in low or "this one also counts" in low
+        excl = "not counting this" in low or "current event does not count" in low
+        inc = ("including this" in low or "this one also counts" in low) and not excl
         if w == 15:
-            fact = "f.senders_15m"
+            fact = "x.undefined" if excl else "f.senders_15m"
         elif w == 30:
-            fact = "f.cp_senders_30m"
+            fact = "x.undefined" if excl else "f.cp_senders_30m"
         elif w == 60:
             fact = "f.senders_to_cp_60m" if inc else "f.payers_60m"
         else:
@@ -469,20 +531,20 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
     # --- Customer / Transfer 60m & new-payee sum ---
     if "earlier transfers or logins" in low and "sum" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "f.cust_amt_60m", "op": op, "value": val}
+        return {"fact": "f.cust_amt_60m" if _win_ok(low, 60) else "x.undefined", "op": op, "value": val}
 
     if "largest earlier transfer" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "f.tr_max_60m", "op": op, "value": val}
+        return {"fact": "f.tr_max_60m" if _win_ok(low, 60) else "x.undefined", "op": op, "value": val}
 
     if "earlier transfers to new payees" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "f.out_new_sum_90m", "op": op, "value": val}
+        return {"fact": "f.out_new_sum_90m" if _win_ok(low, 90) else "x.undefined", "op": op, "value": val}
 
     # --- Card features & fields ---
     if "small payments" in low and "100" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "f.small_card_10m", "op": op, "value": val}
+        return {"fact": "f.small_card_10m" if _win_ok(low, 10) else "x.undefined", "op": op, "value": val}
 
     if "largest" in low and "card" in low:
         m_win = re.search(r"in the (\d+) minutes", low)
@@ -534,7 +596,7 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
     # --- MFS cashouts ---
     if "distinct agents" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "f.agents_90m", "op": op, "value": val}
+        return {"fact": "f.agents_90m" if _win_ok(low, 90) else "x.undefined", "op": op, "value": val}
 
     if "agent" in low:
         op, val = _extract_op_val(clause, quotes)
@@ -543,7 +605,7 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
             return {"all": [{"fact": "event.type", "op": "eq", "value": "MFS_CASHOUT"}, leaf]}
         return leaf
 
-    if "mfs cash-out" in low:
+    if "mfs cash-out" in low and (re.search(r"in the \d+ minutes", low) or "largest" in low or "earlier" in low):
         m_win = re.search(r"in the (\d+) minutes", low)
         w = int(m_win.group(1)) if m_win else 0
         if "largest" in low and w == 45:
@@ -567,7 +629,7 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
 
     if "paid" in low and "bills" in low:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "f.bills_20m", "op": op, "value": val}
+        return {"fact": "f.bills_20m" if _win_ok(low, 20) else "x.undefined", "op": op, "value": val}
 
     # --- Remaining §2 event.* fields ---
     for phrase, fkw in (
@@ -629,11 +691,38 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.amount", "op": op, "value": val}
 
+    # --- Standalone event-type checks ---
+    for et_phrase, et_code in (
+        ("mfs cash-out", "MFS_CASHOUT"),
+        ("card payment", "CARD_TXN"),
+        ("bill payment", "BILL_PAY"),
+        ("salary credit", "SALARY_CREDIT"),
+        ("incoming remittance", "REMITTANCE_IN"),
+        ("beneficiary add", "BENEFICIARY_ADD"),
+        ("password reset", "PASSWORD_RESET"),
+        ("device change", "DEVICE_CHANGE"),
+        ("sim swap", "SIM_SWAP"),
+        ("analyst verdict", "ANALYST_VERDICT"),
+        ("login", "LOGIN"),
+        ("transfer", "TRANSFER"),
+    ):
+        if et_phrase in clow and re.search(r"\b(?:is|it's|event)\b", clow):
+            op = "neq" if ("is not equal to" in clow or "something other than" in clow) else "eq"
+            return {"fact": "event.type", "op": op, "value": et_code}
+
     raise _UnparseableClause(full)
 
 
 def _protect_non_splitting_phrases(s: str) -> str:
     p = s
+    p = re.sub(
+        r"\btransfers?,\s*mfs cash-outs?,\s*card payments?\s+or\s+bill payments?\b",
+        "outgoing_payment_4_kinds",
+        p,
+        flags=re.I,
+    )
+    p = re.sub(r",\s*counted on a calendar in dhaka\s*,", " counted on a calendar in Dhaka ", p, flags=re.I)
+    p = re.sub(r",\s*rounded down\s*,", " rounded down ", p, flags=re.I)
     p = re.sub(r"\bmissing or null\b", "missing_OR_null", p, flags=re.I)
     p = re.sub(r"\bcity or district\b", "city_OR_district", p, flags=re.I)
     p = re.sub(r" or more\b", "_OR_more", p, flags=re.I)
@@ -651,7 +740,7 @@ def _protect_non_splitting_phrases(s: str) -> str:
         flags=re.I,
     )
     p = re.sub(
-        r"(is (?:one|none) of(?:\s+these)?(?:\s*:\s*|\s+)(?:__Q\d+__|-?\d+)(?:\s*,\s*(?:__Q\d+__|-?\d+))*)",
+        r"(is (?:one|none) of(?:\s+these)?(?:\s*:\s*|\s+)(?:__Q\d+__|[A-Za-z0-9_+-]+)(?:\s*,\s*(?:__Q\d+__|[A-Za-z0-9_+-]+))*)",
         lambda m: m.group(1).replace(",", "__COMMA__"),
         p,
         flags=re.I,
@@ -661,7 +750,8 @@ def _protect_non_splitting_phrases(s: str) -> str:
 
 def _restore_phrases(s: str) -> str:
     return (
-        s.replace("missing_OR_null", "missing or null")
+        s.replace("outgoing_payment_4_kinds", "outgoing payments (transfers, MFS cash-outs, card payments or bill payments)")
+        .replace("missing_OR_null", "missing or null")
         .replace("city_OR_district", "city or district")
         .replace("_OR_more", " or more")
         .replace("_OR_less", " or less")

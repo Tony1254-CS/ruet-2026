@@ -10,7 +10,7 @@ Real-time fraud rule engine HTTP service for **Byte City Bank** (`GET /health` a
 - **LLM Compiler:** Groq OpenAI-compatible Chat Completions API (`openai/gpt-oss-120b` primary, `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` fallbacks), multi-key/multi-model rate-limit bucket tracking, chunked per-ruleset batch compilation, plus a last-resort deterministic §1.7 fallback parser (`app/fallback_parser.py`)
 
 ## Architecture
-- `app/main.py`: FastAPI endpoints (`GET`/`HEAD /health`, `POST /decide`), raw JSON body decoding (`MALFORMED_JSON`, rejecting `NaN`/`Infinity` and >2 MiB payloads), SQLite WAL session wiring, idle session eviction.
+- `app/main.py`: FastAPI endpoints (`GET`/`HEAD /health`, `POST /decide`), raw JSON body decoding (`MALFORMED_JSON`, rejecting `NaN`/`Infinity`), SQLite WAL session wiring, idle session eviction.
 - `app/validate.py`: Strict schema, type (`bool` != `int`), timestamp (`+06:00`), calendar date, `SESSION_START` `seq=1`, unique accounts/customers/rule IDs, self-directed `INTERNAL` transfer rejection, enum, session, and account validation (`400` errors without mutating state).
 - `app/session.py`: Per-`session_id` isolation, `seq` ordering, out-of-order buffering with arrival-anchored `gap_timeout_ms` skip in O(1) interval ranges (`409 STALE_SEQ`), `SESSION_END` post-end draining guard, idempotent duplicate replay (including `422`), `409 PAYLOAD_MISMATCH`, timeout-safe cancellation, and incremental SQLite WAL persistence (`sessions_meta` + `session_events`).
 - `app/engine.py`: 7-step decision pipeline (money-in, frozen account, funds check, rule evaluation sorted by `(priority, id)`, hold capacity per Dhaka hour, freeze actions, balance & internal transfer ledger, and `ANALYST_VERDICT` handling).
