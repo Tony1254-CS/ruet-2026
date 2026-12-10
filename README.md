@@ -4,20 +4,20 @@ Real-time fraud rule engine HTTP service for **Byte City Bank** (`GET /health` a
 
 ## Tech Stack
 - **Language:** Python 3.12 / 3.13 (arbitrary-precision integers for >32-bit amounts/thresholds)
-- **Web Framework / ASGI Server:** FastAPI + Uvicorn (single worker, single process, in-memory per-session state with asyncio)
+- **Web Framework / ASGI Server:** FastAPI + Uvicorn (single worker `--workers 1`, asyncio per-session serialization + incremental SQLite WAL session persistence via `SESSION_DB_PATH`)
 - **HTTP Client:** HTTPX (`httpx.AsyncClient`)
 - **Testing:** pytest
 - **LLM Compiler:** Groq OpenAI-compatible Chat Completions API (`openai/gpt-oss-120b` primary, `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` fallbacks), multi-key/multi-model rate-limit bucket tracking, chunked per-ruleset batch compilation, plus a last-resort deterministic §1.7 fallback parser (`app/fallback_parser.py`)
 
 ## Architecture
-- `app/main.py`: FastAPI endpoints (`GET /health`, `POST /decide`), raw JSON body decoding (`MALFORMED_JSON`, rejecting `NaN`/`Infinity`), idle session eviction.
-- `app/validate.py`: Strict schema, type (`bool` != `int`), timestamp (`+06:00`), calendar date, `SESSION_START` `seq=1`, enum, session, and account validation (`400` errors without mutating state).
-- `app/session.py`: Per-`session_id` isolation, `seq` ordering, out-of-order buffering with arrival-anchored `gap_timeout_ms` skip (`409 STALE_SEQ`), idempotent duplicate replay (including `422`), and `409 PAYLOAD_MISMATCH`.
+- `app/main.py`: FastAPI endpoints (`GET`/`HEAD /health`, `POST /decide`), raw JSON body decoding (`MALFORMED_JSON`, rejecting `NaN`/`Infinity` and >2 MiB payloads), SQLite WAL session wiring, idle session eviction.
+- `app/validate.py`: Strict schema, type (`bool` != `int`), timestamp (`+06:00`), calendar date, `SESSION_START` `seq=1`, unique accounts/customers/rule IDs, self-directed `INTERNAL` transfer rejection, enum, session, and account validation (`400` errors without mutating state).
+- `app/session.py`: Per-`session_id` isolation, `seq` ordering, out-of-order buffering with arrival-anchored `gap_timeout_ms` skip in O(1) interval ranges (`409 STALE_SEQ`), `SESSION_END` post-end draining guard, idempotent duplicate replay (including `422`), `409 PAYLOAD_MISMATCH`, timeout-safe cancellation, and incremental SQLite WAL persistence (`sessions_meta` + `session_events`).
 - `app/engine.py`: 7-step decision pipeline (money-in, frozen account, funds check, rule evaluation sorted by `(priority, id)`, hold capacity per Dhaka hour, freeze actions, balance & internal transfer ledger, and `ANALYST_VERDICT` handling).
   - **Multi-rule combination (`combine()`):** If multiple enabled rules match before a `stop` rule, `decision` takes the strictest severity (`DECLINE > HOLD > APPROVE`) and `reason_codes` collects matched reasons in evaluation order (deduplicated, dropping `NONE` if any fraud reason matched).
 - `app/features.py`: All 8 built-in facts and 49 keyword-table `f.*` historical features with boundary-inclusive `[t - W, t]` windows.
 - `app/evaluator.py`: Strict JSON type-aware condition evaluator (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any` with Unicode NFC + lowercasing, `is_missing`).
-- `app/compiler.py`, `app/llm.py`, `app/prompt.txt`, `app/fallback_parser.py`: Chunked parallel batch rule compiler (max 3 rules/call), exact keyword-table mapping + unambiguous alias normalisation, in-memory rule caching, in-flight deduplication, multi-key/multi-model rate-limit cooldown & retry within 7.0 s, and non-cached emergency deterministic fallback.
+- `app/compiler.py`, `app/llm.py`, `app/prompt.txt`, `app/fallback_parser.py`: Chunked parallel batch rule compiler (max 3 rules/call, `5.2s` budget with `0.35s` fallback reserve), deterministic §1.7 outcome & literal verification, tier-safe multi-key/multi-model rate-limit cooldown & retry, plus a recursive-descent §1.7 deterministic fallback parser.
 
 ## Setup & Run Locally
 

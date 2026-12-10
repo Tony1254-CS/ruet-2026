@@ -200,6 +200,10 @@ def _verify_and_heal_rule(compiled: dict[str, Any], rule_text: str) -> dict[str,
             if op in ("gt", "gte", "lt", "lte", "eq", "neq") and type(val) is int:
                 if not re.search(rf"(?<![0-9-]){re.escape(str(val))}(?![0-9])", rule_text):
                     raise ValueError(f"Hallucinated integer literal {val} not found in rule text")
+            elif op in ("in", "not_in") and isinstance(val, list):
+                for item in val:
+                    if type(item) is int and not re.search(rf"(?<![0-9-]){re.escape(str(item))}(?![0-9])", rule_text):
+                        raise ValueError(f"Hallucinated integer list item {item} not found in rule text")
 
             if quoted_strs:
                 if op == "contains_any" and isinstance(val, list):
@@ -587,28 +591,32 @@ class RuleCompiler:
                 votes = max(1, int(os.getenv("LLM_VOTES", "1")))
                 batch_compiled: dict[str, dict[str, Any]] = {}
 
+                llm_deadline = deadline - 0.35
                 if len(batch_rules) > 1 or votes <= 1:
                     chunks = [
                         batch_rules[i : i + MAX_BATCH_SIZE]
                         for i in range(0, len(batch_rules), MAX_BATCH_SIZE)
                     ]
-                    chunk_results = await asyncio.wait_for(
-                        asyncio.gather(
-                            *(
-                                self._call_batch_llm(chunk, deadline=deadline, preferred_pair_idx=chunk_idx)
-                                for chunk_idx, chunk in enumerate(chunks)
+                    try:
+                        chunk_results = await asyncio.wait_for(
+                            asyncio.gather(
+                                *(
+                                    self._call_batch_llm(chunk, deadline=llm_deadline, preferred_pair_idx=chunk_idx)
+                                    for chunk_idx, chunk in enumerate(chunks)
+                                ),
+                                return_exceptions=True,
                             ),
-                            return_exceptions=True,
-                        ),
-                        timeout=max(0.2, deadline - time.monotonic()),
-                    )
-                    for chunk_idx, cr in enumerate(chunk_results):
-                        if isinstance(cr, Exception):
-                            logger.warning("Batch chunk %d failed, falling back per rule: %s", chunk_idx, cr)
-                        else:
-                            chunk_by_id, ptok, model_used, lat_ms = cr
-                            batch_compiled.update(chunk_by_id)
-                            self.last_batch_stats.append((model_used, ptok, lat_ms))
+                            timeout=max(0.15, llm_deadline - time.monotonic()),
+                        )
+                        for chunk_idx, cr in enumerate(chunk_results):
+                            if isinstance(cr, Exception):
+                                logger.warning("Batch chunk %d failed, falling back per rule: %s", chunk_idx, cr)
+                            else:
+                                chunk_by_id, ptok, model_used, lat_ms = cr
+                                batch_compiled.update(chunk_by_id)
+                                self.last_batch_stats.append((model_used, ptok, lat_ms))
+                    except asyncio.TimeoutError:
+                        logger.warning("Batch LLM compilation timed out; falling back per rule")
 
                 missing: list[tuple[int, dict[str, Any]]] = []
                 for idx, r in to_batch:
@@ -624,13 +632,18 @@ class RuleCompiler:
 
                 if missing:
                     async def _compile_missing(i: int, rm: dict[str, Any]) -> None:
-                        try:
-                            base = await self._compile_single_uncached(rm, deadline, votes)
-                        except Exception as llm_exc:
+                        llm_exc: Optional[Exception] = None
+                        base: Optional[dict[str, Any]] = None
+                        if llm_deadline - time.monotonic() > 0.45:
+                            try:
+                                base = await self._compile_single_uncached(rm, llm_deadline, votes)
+                            except Exception as exc:
+                                llm_exc = exc
+                        if base is None:
                             fb = compile_rule_deterministic(rm)
                             if fb is None:
-                                raise llm_exc
-                            base = normalise_compiled_rule(fb, rm)
+                                raise llm_exc or RuntimeError(f"Compilation timed out/failed for rule {rm['id']}")
+                            base = _verify_and_heal_rule(normalise_compiled_rule(fb, rm), rm["text"])
                         results_by_idx[i] = _with_meta(base, rm)
                         f = seen_texts_in_batch[rm["text"]]
                         if not f.done():
@@ -638,7 +651,7 @@ class RuleCompiler:
 
                     await asyncio.wait_for(
                         asyncio.gather(*(_compile_missing(i, rm) for i, rm in missing)),
-                        timeout=max(0.2, deadline - time.monotonic()),
+                        timeout=max(0.25, deadline - time.monotonic()),
                     )
 
             if wait_inflight:

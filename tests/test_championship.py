@@ -751,3 +751,193 @@ def test_all_49_features_and_8_builtins_computed_non_crashing() -> None:
     assert facts_c["f.small_card_10m"] == 1
     assert facts_c["f.card_max_30m"] == 50
     assert facts_c["f.card_max_120m"] == 200
+
+
+def test_nwr1_session_end_ooo_rejects_higher_pending_seq_without_ledger_effect(tmp_path: Path) -> None:
+    """NW-R1: Queued seq > SESSION_END.seq never executes/debits whether arriving before or after SESSION_END."""
+    from app.validate import ValidationError, validate_event
+
+    async def run() -> None:
+        async def ok_c(_: dict[str, Any]) -> list[dict[str, Any]]:
+            return []
+
+        sm = SessionManager(compile_fn=ok_c, db_path=tmp_path / "nwr1.db")
+        try:
+            sid = "S-NWR1"
+            await sm.handle_event(_make_base_session_start(sid, [], accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}], gap_ms=60))
+
+            # seq=4 arrives BEFORE seq=3 SESSION_END (seq=2 missing)
+            tr4 = _make_transfer(sid, 4, "2026-12-10T23:57:00+06:00", amount=200)
+            end3 = {
+                "session_id": sid,
+                "seq": 3,
+                "type": "SESSION_END",
+                "ts": "2026-12-10T23:56:00+06:00",
+                "received_at": "2026-12-10T23:56:00+06:00",
+            }
+            t4 = asyncio.create_task(sm.handle_event(tr4))
+            await asyncio.sleep(0.01)
+            t3 = asyncio.create_task(sm.handle_event(end3))
+            r3, r4 = await asyncio.gather(t3, t4, return_exceptions=True)
+            assert r3[0] == 200 and r3[1]["decision"] == "ACK"
+            assert isinstance(r4, ValidationError) and r4.status == 400 and r4.code == "INVALID_FIELD"
+            assert sm.sessions[sid].avail["A-1"] == 1000
+
+            # Also verify seq > end_seq submitted while SESSION_END is still queued fails validate_event
+            sid2 = "S-NWR1-B"
+            await sm.handle_event(_make_base_session_start(sid2, [], gap_ms=200))
+            end3b = dict(end3, session_id=sid2)
+            t3b = asyncio.create_task(sm.handle_event(end3b))
+            await asyncio.sleep(0.02)
+            try:
+                validate_event(_make_transfer(sid2, 4, "2026-12-10T23:57:00+06:00"), sm.get_session_validation_info)
+                assert False, "Expected INVALID_FIELD against pending SESSION_END"
+            except ValidationError as exc:
+                assert exc.status == 400 and exc.code == "INVALID_FIELD"
+            await t3b
+        finally:
+            sm.close()
+
+    asyncio.run(run())
+
+
+def test_nwr2_hung_llm_recovers_via_deterministic_fallback() -> None:
+    """NW-R2: A hung LLM exceeding batch timeout must still compile via deterministic fallback instead of 422."""
+    from app.llm import LLMResult
+
+    class HangingLLM:
+        async def complete_json(self, *args: Any, **kwargs: Any) -> LLMResult:
+            await asyncio.sleep(10.0)
+            return LLMResult(content="{}", model="hang", key_label="k1", latency_ms=10000, prompt_tokens=1)
+
+    async def run() -> None:
+        comp = RuleCompiler(llm=HangingLLM())  # type: ignore[arg-type]
+        rs = {
+            "version": "R-HANG",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-FALLBACK-OK",
+                    "priority": 10,
+                    "enabled": True,
+                    "text": "If the amount is 5000 Taka or more, hold it for the analysts with no fraud reason, and keep checking the rest.",
+                }
+            ],
+        }
+        t0 = time.monotonic()
+        compiled = await comp.compile_ruleset(rs)
+        elapsed = time.monotonic() - t0
+        assert compiled is not None and len(compiled) == 1
+        assert compiled[0]["then"]["decision"] == "HOLD"
+        assert compiled[0]["when"] == {"fact": "event.amount", "op": "gte", "value": 5000}
+        assert elapsed < 5.4
+
+    asyncio.run(run())
+
+
+def test_nwr3_recursive_descent_randomized_property_roundtrip() -> None:
+    """NW-R3: 100 randomized 1-5 level nested §1.7 ASTs round-trip 100% through recursive-descent fallback."""
+    import random
+    from tools.eval_corpus import eval_sig
+
+    rng = random.Random(20261210)
+    atom_bank: list[tuple[str, dict[str, Any]]] = [
+        ("the customer is a salaried customer", {"fact": "event.customer.segment", "op": "eq", "value": "SALARIED"}),
+        ("the customer is an elderly customer", {"fact": "event.customer.segment", "op": "eq", "value": "ELDERLY"}),
+        ("the customer's age band is \"18-25\"", {"fact": "event.customer.age_band", "op": "eq", "value": "18-25"}),
+        ("the amount is 50000 Taka or more", {"fact": "event.amount", "op": "gte", "value": 50000}),
+        ("the amount is more than 1000 Taka", {"fact": "event.amount", "op": "gt", "value": 1000}),
+        ("the amount is less than 5000 Taka", {"fact": "event.amount", "op": "lt", "value": 5000}),
+        ("the transfer rail is \"RTGS\"", {"fact": "event.rail", "op": "eq", "value": "RTGS"}),
+        ("the transfer rail is one of \"BEFTN\", \"RTGS\"", {"fact": "event.rail", "op": "in", "value": ["BEFTN", "RTGS"]}),
+        ("the merchant's country is none of these: \"BD\"", {"fact": "event.merchant.country", "op": "not_in", "value": ["BD"]}),
+        ("the memo contains any of these, ignoring case: \"bonus\", \"জরুরি\"", {"fact": "event.memo", "op": "contains_any", "value": ["bonus", "জরুরি"]}),
+        ("the memo is missing or null", {"fact": "event.memo", "op": "is_missing", "value": None}),
+        ("the customer's latest SIM swap was 30 minutes ago or less", {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 30}),
+        ("the transfer's geo is the customer's home geo", {"fact": "txn.geo_is_home", "op": "eq", "value": True}),
+        ("this event happened outside the customer's usual city or district", {"fact": "txn.geo_is_home", "op": "eq", "value": False}),
+        ("the spendable balance just before this event is more than 9000000000 Taka", {"fact": "account.balance", "op": "gt", "value": 9000000000}),
+        ("the customer's latest failed login was at least 5 minutes ago", {"fact": "f.mins_since_fail", "op": "gte", "value": 5}),
+    ]
+
+    def gen_expr(depth: int, parent_kind: str | None = None) -> tuple[str, dict[str, Any]]:
+        if depth <= 1:
+            return rng.choice(atom_bank)
+        kinds = [k for k in ("all", "any", "not") if k != parent_kind]
+        kind = rng.choice(kinds)
+        if kind == "not":
+            sub_txt, sub_ast = gen_expr(depth - 1, parent_kind="not")
+            return f"it is not the case that {sub_txt}", {"not": sub_ast}
+        t1, a1 = gen_expr(depth - 1, parent_kind=kind)
+        t2, a2 = gen_expr(depth - 1, parent_kind=kind)
+        if kind == "all":
+            return f"both {t1} and {t2}", {"all": [a1, a2]}
+        return f"either {t1} or {t2}", {"any": [a1, a2]}
+
+    for idx in range(100):
+        cond_txt, exp_ast = gen_expr(rng.randint(1, 5))
+        if idx % 2 == 0:
+            full_txt = f"If {cond_txt}, then decline it as mule activity, freeze the account, and don't check any further rules."
+            exp_then = {"decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": True}
+            exp_stop = True
+        else:
+            full_txt = f"Hold it for the analysts as an account takeover when {cond_txt}. Once that matches, keep checking the rest."
+            exp_then = {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False}
+            exp_stop = False
+
+        got = compile_rule_deterministic({"id": f"FUZZ-{idx}", "priority": 10, "enabled": True, "text": full_txt})
+        assert got is not None, f"Failed on fuzz[{idx}]: {full_txt}"
+        exp_rule = {"when": exp_ast, "then": exp_then, "stop": exp_stop}
+        assert eval_sig(got) == eval_sig(exp_rule), f"Mismatch on fuzz[{idx}]:\nTXT={full_txt}\nGOT={got['when']}\nEXP={exp_ast}"
+
+
+def test_nwr5_incremental_sqlite_restart_and_200_events_speed(tmp_path: Path) -> None:
+    """NW-R5: Incremental O(1) SQLite WAL handles 200 sequential events fast and restores state identically."""
+    db_path = tmp_path / "nwr5.db"
+
+    async def ok_c(_: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    async def phase1() -> None:
+        sm1 = SessionManager(compile_fn=ok_c, db_path=db_path)
+        try:
+            await sm1.handle_event(_make_base_session_start("S-200", [], accounts=[{"account_id": "A-1", "customer_id": "C-1", "balance": 1_000_000}]))
+            t0 = time.monotonic()
+            for seq in range(2, 202):
+                minute = seq // 60
+                sec = seq % 60
+                ts = f"2026-12-10T23:{minute:02d}:{sec:02d}+06:00"
+                st, body = await sm1.handle_event(_make_transfer("S-200", seq, ts, amount=100))
+                assert st == 200 and body["decision"] == "APPROVE"
+            elapsed = time.monotonic() - t0
+            assert elapsed < 3.0, f"Incremental SQLite persistence too slow for 200 events: {elapsed:.2f}s"
+            assert sm1.sessions["S-200"].avail["A-1"] == 1_000_000 - 200 * 100
+        finally:
+            sm1.close()
+
+    async def phase2() -> None:
+        sm2 = SessionManager(compile_fn=ok_c, db_path=db_path)
+        try:
+            sess = sm2.sessions["S-200"]
+            assert sess.avail["A-1"] == 980_000
+            assert len(sess.history) == 201
+            assert sess.next_seq == 202
+        finally:
+            sm2.close()
+
+    asyncio.run(phase1())
+    asyncio.run(phase2())
+
+
+def test_nwr7_duplicate_rule_id_rejected() -> None:
+    """NW-R7: Duplicate rule IDs inside one ruleset must return 400 INVALID_FIELD."""
+    with TestClient(app) as client:
+        rs = _make_base_session_start(
+            "S-DUP-RID",
+            [
+                {"id": "R-SAME", "priority": 10, "enabled": True, "text": "approve it with no fraud reason, and keep checking the rest."},
+                {"id": "R-SAME", "priority": 20, "enabled": True, "text": "hold it for the analysts with no fraud reason, and keep checking the rest."},
+            ],
+        )
+        resp = client.post("/decide", json=rs)
+        assert resp.status_code == 400 and resp.json() == {"error": "INVALID_FIELD"}

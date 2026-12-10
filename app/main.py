@@ -68,6 +68,8 @@ def _reject_constant(val: str) -> None:
 async def decide(request: Request) -> JSONResponse:
     try:
         raw = await request.body()
+        if len(raw) > 2 * 1024 * 1024:
+            return JSONResponse(status_code=400, content={"error": "MALFORMED_JSON"})
         payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
     except Exception:
         return JSONResponse(status_code=400, content={"error": "MALFORMED_JSON"})

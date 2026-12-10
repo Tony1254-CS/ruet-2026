@@ -200,10 +200,14 @@ def _validate_ruleset(rs: dict[str, Any]) -> None:
     rules_list = _require_key(rs, "rules")
     if not isinstance(rules_list, list):
         raise ValidationError(400, "INVALID_FIELD")
+    seen_ids: set[str] = set()
     for r in rules_list:
         if not isinstance(r, dict):
             raise ValidationError(400, "INVALID_FIELD")
-        _require_str(r, "id", non_empty=True)
+        rid = _require_str(r, "id", non_empty=True)
+        if rid in seen_ids:
+            raise ValidationError(400, "INVALID_FIELD")
+        seen_ids.add(rid)
         _require_int(r, "priority")
         _require_bool(r, "enabled")
         _require_str(r, "text")

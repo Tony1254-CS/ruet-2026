@@ -466,9 +466,17 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
             return {"all": [{"fact": "event.type", "op": "eq", "value": "CARD_TXN"}, leaf]}
         return leaf
 
-    if "entry mode" in low:
-        op, val = _extract_op_val(clause, quotes)
-        return {"fact": "event.entry_mode", "op": op, "value": val}
+    if "entry mode" in low or ("card payment" in low and (re.search(r"\bat\s+pos\b", low) or re.search(r"\bonline\b", low))):
+        if "entry mode" in low:
+            op, val = _extract_op_val(clause, quotes)
+            leaf = {"fact": "event.entry_mode", "op": op, "value": val}
+        elif re.search(r"\bat\s+pos\b", low):
+            leaf = {"fact": "event.entry_mode", "op": "eq", "value": "POS"}
+        else:
+            leaf = {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
+        if "card payment" in low:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "CARD_TXN"}, leaf]}
+        return leaf
 
     # --- MFS cashouts ---
     if "distinct agents" in low:
@@ -612,162 +620,216 @@ def _restore_phrases(s: str) -> str:
     )
 
 
-def _split_top_or(s: str) -> list[str]:
-    p = _protect_non_splitting_phrases(s)
-    parts = re.split(r",?\s+or\s+", p)
-    return [_restore_phrases(x).strip(" ,.") for x in parts if x.strip(" ,.")]
+_COLON_ALL_RE = re.compile(
+    r"(?:all\s+of\s+these(?:\s+(?:are\s+met|are\s+true|hold))?|"
+    r"both\s+of\s+these(?:\s+hold)?|"
+    r"(?:two|three|four|five|\d+)\s+things(?:\s+come\s+together)?)\s*:\s*",
+    re.I,
+)
+_COLON_ANY_RE = re.compile(
+    r"(?:any\s+one\s+of\s+these(?:\s+(?:holds|is\s+true|are\s+met))?|"
+    r"either\s+of\s+these(?:\s+holds)?)\s*:\s*",
+    re.I,
+)
+_ON_TOP_RE = re.compile(r"(?:,\s*)?and\s+on\s+top\s+of\s+both\s+of\s+those\s+either\s+", re.I)
+_SEP_AND_RE = re.compile(r"(?:,\s*and\b\s*|and\b\s+|,\s*)", re.I)
+_SEP_OR_RE = re.compile(r"(?:,\s*or\b\s*|or\b\s+)", re.I)
+_LEAF_DELIM_RE = re.compile(r"(?:,\s*(?:and|or)\b|\s+(?:and|or)\b|,)", re.I)
 
 
-def _split_top_and(s: str) -> list[str]:
-    p = _protect_non_splitting_phrases(s)
-    # Do not split ", or " as an AND boundary!
-    p = re.sub(r",\s+or\s+", "__COMMA_OR__", p)
-    parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", p)
-    return [_restore_phrases(x.replace("__COMMA_OR__", ", or ")).strip(" ,.") for x in parts if x.strip(" ,.")]
-
-
-def _flatten_all(children: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _flatten_same(kind: str, nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for c in children:
-        if "all" in c and len(c["all"]) > 0:
-            out.extend(c["all"])
+    for n in nodes:
+        if kind in n and len(n[kind]) > 0:
+            out.extend(n[kind])
         else:
-            out.append(c)
+            out.append(n)
     return out
 
 
-def _mask_negated_groups(s: str) -> tuple[str, list[str]]:
-    """Protect nested 'it is not the case that (both ... and ... | either ... or ...)' before outer splits."""
-    groups: list[str] = []
-    # Match innermost 'it is not the case that (either ... or ... | both ... and ...)' cleanly
-    pattern = re.compile(
-        r"it is not the case that\s+(?:"
-        r"either\s+[^.;]+?\s+or\s+[^.;]+?(?=(?:,\s*(?:and|or)\b|\.\s|$))|"
-        r"both\s+.+?\s+and\s+[^,.;]+"
-        r")",
-        re.I,
-    )
-    out = s
-    while True:
-        # Reverse search so inner negated groups (like inside 'both A and not(either X or Y)') mask first
-        matches = list(pattern.finditer(out))
-        if not matches:
-            break
-        changed = False
-        for m in reversed(matches):
-            txt = m.group(0)
-            if txt.lower().startswith("it is not the case that"):
-                idx = len(groups)
-                groups.append(txt)
-                out = out[: m.start()] + f"__NEGGRP{idx}__" + out[m.end() :]
-                changed = True
+class _CondParser:
+    """True recursive-descent parser for §1.7 structured English boolean conditions."""
+
+    def __init__(self, s: str, quotes: list[str], parens: list[str]) -> None:
+        self.s = _protect_non_splitting_phrases(s.strip(" .,;"))
+        self.quotes = quotes
+        self.parens = parens
+        self.pos = 0
+        self.n = len(self.s)
+
+    def _skip_ws(self) -> None:
+        while self.pos < self.n and self.s[self.pos] in " \t\n\r":
+            self.pos += 1
+
+    def _peek_match(self, regex: re.Pattern[str]) -> Optional[re.Match[str]]:
+        self._skip_ws()
+        return regex.match(self.s, self.pos)
+
+    def _starts_ci(self, prefix: str) -> bool:
+        self._skip_ws()
+        return self.s[self.pos : self.pos + len(prefix)].lower() == prefix
+
+    def _eat_ci(self, prefix: str) -> bool:
+        self._skip_ws()
+        if self.s[self.pos : self.pos + len(prefix)].lower() == prefix:
+            self.pos += len(prefix)
+            return True
+        return False
+
+    def parse_top(self) -> dict[str, Any]:
+        node = self.parse_unit()
+        self._skip_ws()
+        if self.pos >= self.n:
+            return node
+
+        m_top = self._peek_match(_ON_TOP_RE)
+        if m_top:
+            self.pos = m_top.end()
+            rhs = self.parse_or_list()
+            left = _flatten_same("all", [node]) if "all" in node else [node]
+            out = {"all": [*left, rhs]}
+        elif self._peek_match(_SEP_OR_RE):
+            out = self.parse_or_list(first=node)
+        elif self._peek_match(_SEP_AND_RE):
+            out = self.parse_and_list(first=node, top_level=True)
+        else:
+            out = node
+
+        self._skip_ws()
+        if self.pos < self.n:
+            raise _UnparseableClause(f"Unconsumed condition tail: {self.s[self.pos:]}")
+        return out
+
+    def parse_unit(self) -> dict[str, Any]:
+        self._skip_ws()
+
+        # Empty-list condition phrases are leaf atoms even though they start with "all of"/"any one of"
+        rem_low = self.s[self.pos :].lower()
+        if rem_low.startswith("all of an empty list") or rem_low.startswith("any one of an empty list"):
+            return self.parse_leaf_atom()
+
+        if self._eat_ci("it is not the case that "):
+            return {"not": self.parse_unit()}
+
+        m_cal = self._peek_match(_COLON_ALL_RE)
+        if m_cal:
+            self.pos = m_cal.end()
+            return self.parse_and_list(colon_group=True)
+
+        m_cny = self._peek_match(_COLON_ANY_RE)
+        if m_cny:
+            self.pos = m_cny.end()
+            return self.parse_or_list(colon_group=True)
+
+        if self._eat_ci("both "):
+            u1 = self.parse_unit()
+            m_sep = self._peek_match(_SEP_AND_RE)
+            if m_sep:
+                self.pos = m_sep.end()
+                u2 = self.parse_unit()
+                return {"all": _flatten_same("all", [u1, u2])}
+            return u1
+
+        if self._eat_ci("either "):
+            u1 = self.parse_unit()
+            m_sep = self._peek_match(_SEP_OR_RE)
+            if m_sep:
+                self.pos = m_sep.end()
+                u2 = self.parse_unit()
+                return {"any": _flatten_same("any", [u1, u2])}
+            return u1
+
+        return self.parse_leaf_atom()
+
+    def parse_and_list(
+        self,
+        first: Optional[dict[str, Any]] = None,
+        colon_group: bool = False,
+        top_level: bool = False,
+    ) -> dict[str, Any]:
+        items: list[dict[str, Any]] = [first if first is not None else self.parse_unit()]
+        while True:
+            self._skip_ws()
+            if self.pos >= self.n:
                 break
-        if not changed:
-            break
-    return out, groups
+            m_top = self._peek_match(_ON_TOP_RE)
+            if m_top:
+                self.pos = m_top.end()
+                items.append(self.parse_or_list())
+                continue
+            # If we are inside a prefixed colon group inside an outer OR (e.g. "either all of these: A and B, or C"),
+            # stop before ", or " or " or " so the outer OR consumes it!
+            if self._peek_match(_SEP_OR_RE):
+                break
+            m_and = self._peek_match(_SEP_AND_RE)
+            if not m_and:
+                break
+            sep_txt = m_and.group(0).strip()
+            # In non-colon context, a bare trailing comma might precede nothing
+            self.pos = m_and.end()
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            items.append(self.parse_unit())
+        if len(items) == 1:
+            return items[0]
+        return {"all": _flatten_same("all", items)}
+
+    def parse_or_list(
+        self,
+        first: Optional[dict[str, Any]] = None,
+        colon_group: bool = False,
+    ) -> dict[str, Any]:
+        items: list[dict[str, Any]] = [first if first is not None else self.parse_unit()]
+        while True:
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            m_or = self._peek_match(_SEP_OR_RE)
+            if not m_or:
+                break
+            self.pos = m_or.end()
+            self._skip_ws()
+            branch_start = self.pos
+            branch = self.parse_unit()
+            branch_low = self.s[branch_start : self.pos].lower()
+            is_where_leaf = " where " in branch_low and not (
+                branch_low.startswith("both ")
+                or branch_low.startswith("either ")
+                or branch_low.startswith("it is not the case that ")
+                or bool(_COLON_ALL_RE.match(branch_low))
+                or bool(_COLON_ANY_RE.match(branch_low))
+            )
+            while is_where_leaf and self._starts_ci("and "):
+                m_and = self._peek_match(_SEP_AND_RE)
+                if not m_and:
+                    break
+                self.pos = m_and.end()
+                extra = self.parse_unit()
+                branch = {"all": _flatten_same("all", [branch, extra])}
+            items.append(branch)
+        if len(items) == 1:
+            return items[0]
+        return {"any": _flatten_same("any", items)}
+
+    def parse_leaf_atom(self) -> dict[str, Any]:
+        self._skip_ws()
+        start = self.pos
+        m = _LEAF_DELIM_RE.search(self.s, start)
+        if m:
+            raw = self.s[start : m.start()]
+            self.pos = m.start()
+        else:
+            raw = self.s[start:]
+            self.pos = self.n
+        restored = _restore_phrases(raw).strip(" .,;")
+        if not restored:
+            raise _UnparseableClause(raw)
+        return _parse_leaf(restored, self.quotes, self.parens)
 
 
 def _parse_cond(s: str, quotes: list[str], parens: list[str]) -> dict[str, Any]:
-    s = s.strip(" .,;")
-    low = s.lower()
-
-    if low.startswith("it is not the case that "):
-        inner = s[len("it is not the case that ") :].strip()
-        return {"not": _parse_cond(inner, quotes, parens)}
-
-    # Mask inner negated sub-groups before top-level splitting
-    if "it is not the case that " in low:
-        masked_s, neg_groups = _mask_negated_groups(s)
-        if neg_groups:
-            def _parse_with_negs(sub: str) -> dict[str, Any]:
-                sub = sub.strip(" .,;")
-                m_only = re.fullmatch(r"__NEGGRP(\d+)__", sub)
-                if m_only:
-                    return _parse_cond(neg_groups[int(m_only.group(1))], quotes, parens)
-                if "__NEGGRP" not in sub:
-                    return _parse_cond(sub, quotes, parens)
-                # Replace placeholders inside recursive tree after splitting
-                unmasked = re.sub(r"__NEGGRP(\d+)__", lambda m: neg_groups[int(m.group(1))], sub)
-                return _parse_cond(unmasked, quotes, parens)
-
-            # Check ", and any one of these holds: <RHS>" or ", and all of these hold: <RHS>"
-            m_any_tail = re.search(r",\s*and\s+any\s+one\s+of\s+these\s+(?:holds|is true|are met):\s*(.+)$", masked_s, re.I)
-            if m_any_tail:
-                prefix = masked_s[: m_any_tail.start()].strip()
-                rhs = m_any_tail.group(1).strip()
-                and_children = _flatten_all([_parse_with_negs(p) for p in _split_top_and(prefix)])
-                # Split rhs on ", or both " / ", or " while keeping "both ... and ..." intact
-                or_branches = _split_top_or(rhs)
-                or_children = [_parse_with_negs(b) for b in or_branches]
-                return {"all": [*and_children, {"any": or_children}]}
-
-            and_parts = _split_top_and(masked_s)
-            if len(and_parts) > 1:
-                return {"all": _flatten_all([_parse_with_negs(p) for p in and_parts])}
-            or_parts = _split_top_or(masked_s)
-            if len(or_parts) > 1:
-                return {"any": [_parse_with_negs(p) for p in or_parts]}
-
-    # Check ", and any one of these holds: <RHS>"
-    m_any_tail = re.search(r",\s*and\s+any\s+one\s+of\s+these\s+(?:holds|is true|are met):\s*(.+)$", s, re.I)
-    if m_any_tail:
-        prefix = s[: m_any_tail.start()].strip()
-        rhs = m_any_tail.group(1).strip()
-        and_children = _flatten_all([_parse_cond(p, quotes, parens) for p in _split_top_and(prefix)])
-        or_children = [_parse_cond(b, quotes, parens) for b in _split_top_or(rhs)]
-        return {"all": [*and_children, {"any": or_children}]}
-
-    # "X, and on top of both of those either Y or Z"
-    m_top = re.search(r",?\s*and\s+on\s+top\s+of\s+both\s+of\s+those\s+either\s+(.+)$", s, re.I)
-    if m_top:
-        prefix = s[: m_top.start()].strip()
-        or_part = m_top.group(1).strip()
-        and_children = [_parse_cond(p, quotes, parens) for p in _split_top_and(prefix)]
-        or_children = [_parse_cond(p, quotes, parens) for p in _split_top_or(or_part)]
-        return {"all": [*and_children, {"any": or_children}]}
-
-    # "both A and B" (only if "both " is at start)
-    if low.startswith("both "):
-        rest = s[5:].strip()
-        parts = _split_top_and(rest)
-        if len(parts) > 1:
-            return {"all": _flatten_all([_parse_cond(p, quotes, parens) for p in parts])}
-
-    # Top-level "either ... or ..." without outer ", and "
-    if low.startswith("either ") and ", and " not in low:
-        rest = s[7:].strip()
-        or_parts = _split_top_or(rest)
-        if len(or_parts) > 1:
-            return {"any": [_parse_cond(p, quotes, parens) for p in or_parts]}
-
-    # Top-level ", or it's ..." / ", or it is ..." branch split (avoids splitting inner "where X and Y" across branches)
-    if re.search(r",\s+or\s+(?:it's|it\s+is)\b", low) and not re.search(r",\s+and\s+", low):
-        or_parts = re.split(r",\s+or\s+(?=(?:it's|it\s+is)\b)", s, flags=re.I)
-        if len(or_parts) > 1:
-            return {"any": [_parse_cond(p, quotes, parens) for p in or_parts]}
-
-    # Check if top-level is pure OR (has top-level ", or " / " or " and NO top-level ", and " / " and ")
-    and_parts = _split_top_and(s)
-    if len(and_parts) == 1:
-        or_parts = _split_top_or(s)
-        if len(or_parts) > 1:
-            return {"any": [_parse_cond(p, quotes, parens) for p in or_parts]}
-
-    if len(and_parts) > 1:
-        children: list[dict[str, Any]] = []
-        for ap in and_parts:
-            ap_low = ap.lower()
-            if ap_low.startswith("either "):
-                children.append({"any": [_parse_cond(op_p, quotes, parens) for op_p in _split_top_or(ap[7:])]})
-            else:
-                c = _parse_cond(ap, quotes, parens)
-                if "all" in c and len(c["all"]) > 1:
-                    children.extend(c["all"])
-                else:
-                    children.append(c)
-        return {"all": children}
-
-    return _parse_leaf(s, quotes, parens)
+    return _CondParser(s, quotes, parens).parse_top()
 
 
 def compile_rule_deterministic(rule_meta: dict[str, Any]) -> Optional[dict[str, Any]]:

@@ -127,10 +127,21 @@ class SessionManager:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS sessions ("
+                "CREATE TABLE IF NOT EXISTS sessions_meta ("
                 "session_id TEXT PRIMARY KEY, "
                 "updated_at REAL NOT NULL, "
-                "state_json TEXT NOT NULL)"
+                "meta_json TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS session_events ("
+                "session_id TEXT NOT NULL, "
+                "seq INTEGER NOT NULL, "
+                "ts_epoch INTEGER NOT NULL, "
+                "status INTEGER NOT NULL, "
+                "fp TEXT NOT NULL, "
+                "event_json TEXT NOT NULL, "
+                "response_json TEXT NOT NULL, "
+                "PRIMARY KEY (session_id, seq))"
             )
             self._db = conn
             self._load_sessions()
@@ -147,7 +158,7 @@ class SessionManager:
             self._db = None
 
     @staticmethod
-    def _serialize_session(sess: Session) -> str:
+    def _serialize_meta(sess: Session) -> str:
         obj = {
             "session_id": sess.session_id,
             "hold_capacity_per_hour": sess.hold_capacity_per_hour,
@@ -160,51 +171,64 @@ class SessionManager:
             "end_seq": sess.end_seq,
             "frozen": sorted(sess.frozen),
             "next_seq": sess.next_seq,
-            "responses": {str(k): [v[0], v[1], v[2]] for k, v in sess.responses.items()},
             "given_up_ranges": [[lo, hi] for lo, hi in sess.given_up_ranges],
-            "history": [[ep, ev] for ep, ev in sess.history],
-            "events_by_seq": {str(k): v for k, v in sess.events_by_seq.items()},
             "holds": {str(k): v for k, v in sess.holds.items()},
             "cap_used": sess.cap_used,
             "fraud_payees": sorted(sess.fraud_payees),
         }
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
-    @staticmethod
-    def _deserialize_session(raw: str) -> Session:
-        d = json.loads(raw)
-        return Session(
-            session_id=d["session_id"],
-            hold_capacity_per_hour=d["hold_capacity_per_hour"],
-            gap_timeout_ms=d["gap_timeout_ms"],
-            accounts=set(d["accounts"]),
-            account_owners=dict(d["account_owners"]),
-            avail=dict(d["avail"]),
-            default_outcome=dict(d["default_outcome"]),
-            rules=d["rules"],
-            end_seq=d["end_seq"],
-            frozen=set(d["frozen"]),
-            next_seq=d["next_seq"],
-            responses={int(k): (v[0], v[1], v[2]) for k, v in d["responses"].items()},
-            given_up_ranges=[(r[0], r[1]) for r in d["given_up_ranges"]],
-            history=[(item[0], item[1]) for item in d["history"]],
-            events_by_seq={int(k): v for k, v in d["events_by_seq"].items()},
-            holds={int(k): v for k, v in d["holds"].items()},
-            cap_used=dict(d["cap_used"]),
-            fraud_payees=set(d["fraud_payees"]),
-        )
-
     def _load_sessions(self) -> None:
         if self._db is None:
             return
         cutoff = time.time() - 6 * 3600
         try:
-            self._db.execute("DELETE FROM sessions WHERE updated_at < ?", (cutoff,))
-            rows = self._db.execute("SELECT state_json FROM sessions").fetchall()
-            for (raw,) in rows:
+            self._db.execute(
+                "DELETE FROM session_events WHERE session_id IN "
+                "(SELECT session_id FROM sessions_meta WHERE updated_at < ?)",
+                (cutoff,),
+            )
+            self._db.execute("DELETE FROM sessions_meta WHERE updated_at < ?", (cutoff,))
+            meta_rows = self._db.execute("SELECT meta_json FROM sessions_meta").fetchall()
+            for (raw_meta,) in meta_rows:
                 try:
-                    sess = self._deserialize_session(raw)
-                    self.sessions[sess.session_id] = sess
+                    d = json.loads(raw_meta)
+                    sid = d["session_id"]
+                    ev_rows = self._db.execute(
+                        "SELECT seq, ts_epoch, status, fp, event_json, response_json "
+                        "FROM session_events WHERE session_id = ? ORDER BY seq ASC",
+                        (sid,),
+                    ).fetchall()
+                    responses: dict[int, tuple[int, dict[str, Any], str]] = {}
+                    history: list[tuple[int, dict[str, Any]]] = []
+                    events_by_seq: dict[int, dict[str, Any]] = {}
+                    for seq, ts_ep, st, fp, ev_raw, resp_raw in ev_rows:
+                        ev = json.loads(ev_raw)
+                        resp = json.loads(resp_raw)
+                        responses[seq] = (st, resp, fp)
+                        events_by_seq[seq] = ev
+                        history.append((ts_ep, ev))
+                    sess = Session(
+                        session_id=sid,
+                        hold_capacity_per_hour=d["hold_capacity_per_hour"],
+                        gap_timeout_ms=d["gap_timeout_ms"],
+                        accounts=set(d["accounts"]),
+                        account_owners=dict(d["account_owners"]),
+                        avail=dict(d["avail"]),
+                        default_outcome=dict(d["default_outcome"]),
+                        rules=d["rules"],
+                        end_seq=d["end_seq"],
+                        frozen=set(d["frozen"]),
+                        next_seq=d["next_seq"],
+                        responses=responses,
+                        given_up_ranges=[(r[0], r[1]) for r in d["given_up_ranges"]],
+                        history=history,
+                        events_by_seq=events_by_seq,
+                        holds={int(k): v for k, v in d["holds"].items()},
+                        cap_used=dict(d["cap_used"]),
+                        fraud_payees=set(d["fraud_payees"]),
+                    )
+                    self.sessions[sid] = sess
                 except Exception as exc:
                     logger.warning("Skipping corrupt persisted session row: %s", exc)
             if self.sessions:
@@ -212,17 +236,66 @@ class SessionManager:
         except Exception as exc:
             logger.warning("Failed hydrating sessions from SQLite: %s", exc)
 
-    def _save_session(self, sess: Session) -> None:
+    def _save_meta(self, sess: Session) -> None:
         if self._db is None:
             return
         try:
-            raw = self._serialize_session(sess)
+            raw_meta = self._serialize_meta(sess)
             self._db.execute(
-                "INSERT OR REPLACE INTO sessions (session_id, updated_at, state_json) VALUES (?, ?, ?)",
-                (sess.session_id, time.time(), raw),
+                "INSERT OR REPLACE INTO sessions_meta (session_id, updated_at, meta_json) VALUES (?, ?, ?)",
+                (sess.session_id, time.time(), raw_meta),
             )
         except Exception as exc:
-            logger.warning("Failed persisting session %s: %s", sess.session_id, exc)
+            logger.warning("Failed persisting meta for %s: %s", sess.session_id, exc)
+
+    def _save_committed_event(
+        self,
+        sess: Session,
+        seq: int,
+        ev: dict[str, Any],
+        status: int,
+        body: dict[str, Any],
+        fp: str,
+    ) -> None:
+        if self._db is None:
+            return
+        try:
+            ts_ep = parse_ts_epoch(ev["ts"])
+            ev_json = json.dumps(ev, ensure_ascii=False, separators=(",", ":"))
+            resp_json = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            meta_json = self._serialize_meta(sess)
+            self._db.execute("BEGIN")
+            self._db.execute(
+                "INSERT OR REPLACE INTO session_events "
+                "(session_id, seq, ts_epoch, status, fp, event_json, response_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (sess.session_id, seq, ts_ep, status, fp, ev_json, resp_json),
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO sessions_meta (session_id, updated_at, meta_json) VALUES (?, ?, ?)",
+                (sess.session_id, time.time(), meta_json),
+            )
+            self._db.execute("COMMIT")
+        except Exception as exc:
+            try:
+                self._db.execute("ROLLBACK")
+            except Exception:
+                pass
+            logger.warning("Failed persisting event seq=%d for %s: %s", seq, sess.session_id, exc)
+
+    def _delete_persisted_session(self, session_id: str) -> None:
+        if self._db is None:
+            return
+        try:
+            self._db.execute("BEGIN")
+            self._db.execute("DELETE FROM session_events WHERE session_id = ?", (session_id,))
+            self._db.execute("DELETE FROM sessions_meta WHERE session_id = ?", (session_id,))
+            self._db.execute("COMMIT")
+        except Exception:
+            try:
+                self._db.execute("ROLLBACK")
+            except Exception:
+                pass
 
     def get_session_accounts(self, session_id: str) -> Optional[set[str]]:
         sess = self.sessions.get(session_id)
@@ -232,12 +305,15 @@ class SessionManager:
         sess = self.sessions.get(session_id)
         if sess is None:
             return None
+        queued_ends = [p.seq for p in sess.pending.values() if not p.aborted and p.payload["type"] == "SESSION_END"]
+        candidates = ([sess.end_seq] if sess.end_seq is not None else []) + queued_ends
+        effective_end = min(candidates) if candidates else None
         return {
             "owners": sess.account_owners,
             "next_seq": sess.next_seq,
             "known_seqs": set(sess.responses.keys()) | set(sess.pending.keys()),
             "is_given_up": sess.is_given_up,
-            "end_seq": sess.end_seq,
+            "end_seq": effective_end,
         }
 
     def _create_session(self, payload: dict[str, Any]) -> Session:
@@ -257,7 +333,7 @@ class SessionManager:
             default_outcome=default_outcome,
         )
         self.sessions[sess.session_id] = sess
-        self._save_session(sess)
+        self._save_meta(sess)
         return sess
 
     def _cancel_gap_timer(self, sess: Session) -> None:
@@ -285,7 +361,7 @@ class SessionManager:
         sess.add_given_up_range(sess.next_seq, m)
         logger.info("Session %s gap timeout: skipped %d..%d -> next_seq=%d", sess.session_id, sess.next_seq, m - 1, m)
         sess.next_seq = m
-        self._save_session(sess)
+        self._save_meta(sess)
         await self._drain(sess)
 
     async def _process_one(self, sess: Session, item: PendingEvent) -> tuple[int, dict[str, Any]]:
@@ -336,6 +412,8 @@ class SessionManager:
         sess.draining = True
         try:
             while sess.next_seq in sess.pending:
+                if sess.end_seq is not None and sess.next_seq > sess.end_seq:
+                    break
                 self._cancel_gap_timer(sess)
                 item = sess.pending[sess.next_seq]
                 if item.aborted:
@@ -361,12 +439,29 @@ class SessionManager:
                         for p in sess.pending.values():
                             if p.seq != item.seq:
                                 p.arrived_at += compile_dt
-                if item.payload["type"] == "SESSION_END":
-                    sess.end_seq = item.seq
+
                 sess.pending.pop(item.seq, None)
                 sess.responses[item.seq] = (status, body, item.fp)
                 sess.next_seq += 1
-                self._save_session(sess)
+
+                if item.payload["type"] == "SESSION_END":
+                    sess.end_seq = item.seq
+                    # NW-R1 fix: fail/evict any queued pending events with seq > SESSION_END.seq
+                    invalid_seqs = [s for s in sess.pending.keys() if s > sess.end_seq]
+                    for bad_seq in invalid_seqs:
+                        bad_item = sess.pending.pop(bad_seq)
+                        bad_item.aborted = True
+                        if bad_item.compile_task is not None and not bad_item.compile_task.done():
+                            bad_item.compile_task.cancel()
+                        if not bad_item.future.done():
+                            bad_item.future.set_exception(ValidationError(400, "INVALID_FIELD"))
+                            bad_item.future.exception()
+                    self._save_committed_event(sess, item.seq, item.payload, status, body, item.fp)
+                    if not item.future.done():
+                        item.future.set_result((status, body))
+                    break
+
+                self._save_committed_event(sess, item.seq, item.payload, status, body, item.fp)
                 if not item.future.done():
                     item.future.set_result((status, body))
         finally:
@@ -388,11 +483,7 @@ class SessionManager:
                 if item.seq == 1:
                     self._cancel_gap_timer(sess)
                     self.sessions.pop(sess.session_id, None)
-                    if self._db is not None:
-                        try:
-                            self._db.execute("DELETE FROM sessions WHERE session_id = ?", (sess.session_id,))
-                        except Exception:
-                            pass
+                    self._delete_persisted_session(sess.session_id)
                 elif sess.pending and sess.next_seq not in sess.pending and not sess.draining:
                     self._arm_gap_timer(sess)
             raise
@@ -454,9 +545,5 @@ class SessionManager:
         for sid in stale:
             self._cancel_gap_timer(self.sessions[sid])
             del self.sessions[sid]
-            if self._db is not None:
-                try:
-                    self._db.execute("DELETE FROM sessions WHERE session_id = ?", (sid,))
-                except Exception:
-                    pass
+            self._delete_persisted_session(sid)
         return len(stale)
