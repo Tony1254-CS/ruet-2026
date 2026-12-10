@@ -40,7 +40,7 @@ def _parse_reset_seconds(raw: Optional[str]) -> float:
 
 
 def _is_emergency_model(model: str) -> bool:
-    return "20b" in model.lower()
+    return bool(re.search(r"(?<![0-9])20b\b", model.lower()))
 
 
 @dataclass
@@ -73,7 +73,12 @@ class LLMClient:
     @staticmethod
     def _load_keys() -> list[str]:
         keys: list[str] = []
-        for raw in (os.getenv("LLM_API_KEYS", ""), os.getenv("LLM_API_KEY", "")):
+        for raw in (
+            os.getenv("LLM_API_KEYS", ""),
+            os.getenv("LLM_API_KEY", ""),
+            os.getenv("LLM_FALLBACK_API_KEYS", ""),
+            os.getenv("LLM_FALLBACK_API_KEY", ""),
+        ):
             for part in raw.split(","):
                 k = part.strip()
                 if k and k not in keys:
@@ -325,6 +330,9 @@ class LLMClient:
                     ValueError,
                     asyncio.TimeoutError,
                 ) as exc:
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                        st = self.buckets.setdefault(pair, BucketState())
+                        st.cooldown_until = time.monotonic() + 60.0
                     logger.warning("LLM call error on (%s, key#%d): %s", model, key_idx + 1, type(exc).__name__)
                     last_err = exc
 

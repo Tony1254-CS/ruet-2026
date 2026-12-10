@@ -98,6 +98,10 @@ def _make_transfer(
 
 
 def test_tier_safe_rotation_never_puts_20b_before_primary() -> None:
+    assert not _is_emergency_model("openai/gpt-oss-120b")
+    assert not _is_emergency_model("qwen/qwen3.8-27b")
+    assert _is_emergency_model("openai/gpt-oss-20b")
+
     client = LLMClient()
     client.keys = ["k1", "k2"]
     client.primary_model = "openai/gpt-oss-120b"
@@ -986,3 +990,48 @@ def test_large_payload_over_2mib_not_rejected_as_malformed_json() -> None:
         resp = client.post("/decide", json=tr)
         # Should reach validation -> UNKNOWN_SESSION, NOT 400 MALFORMED_JSON
         assert resp.status_code == 400 and resp.json() == {"error": "UNKNOWN_SESSION"}
+
+
+def test_fallback_api_key_loading_and_429_failover(monkeypatch: Any) -> None:
+    """Verify LLM_FALLBACK_API_KEY loads after primary key and takes over immediately on 429."""
+    import httpx
+    from app.llm import _RateLimitError
+
+    monkeypatch.delenv("LLM_API_KEYS", raising=False)
+    monkeypatch.delenv("LLM_FALLBACK_API_KEYS", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "gsk-primary-test")
+    monkeypatch.setenv("LLM_FALLBACK_API_KEY", "gsk-fallback-test")
+
+    client = LLMClient()
+    assert client.keys == ["gsk-primary-test", "gsk-fallback-test"]
+
+    attempted_keys: list[str] = []
+
+    async def fake_openai(
+        key: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_s: float,
+        max_tokens: int,
+        use_json_format: bool = True,
+    ) -> tuple[str, int, httpx.Headers]:
+        attempted_keys.append(key)
+        if key == "gsk-primary-test":
+            raise _RateLimitError(httpx.Headers({"retry-after": "5"}))
+        return ('{"rules": []}', 42, httpx.Headers({}))
+
+    monkeypatch.setattr(client, "_call_openai_compat", fake_openai)
+
+    async def run() -> None:
+        res1 = await client.complete_json("sys", "usr", deadline=time.monotonic() + 5.0, preferred_pair_idx=0)
+        assert res1.key_label == "key#2"
+        assert res1.model == client.primary_model
+        assert attempted_keys == ["gsk-primary-test", "gsk-fallback-test"]
+
+        # While primary key is in cooldown, next call goes directly to fallback key without retrying primary
+        res2 = await client.complete_json("sys", "usr", deadline=time.monotonic() + 5.0, preferred_pair_idx=0)
+        assert res2.key_label == "key#2"
+        assert attempted_keys == ["gsk-primary-test", "gsk-fallback-test", "gsk-fallback-test"]
+
+    asyncio.run(run())
