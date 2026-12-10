@@ -181,7 +181,7 @@ class SessionManager:
     def _load_sessions(self) -> None:
         if self._db is None:
             return
-        cutoff = time.time() - 6 * 3600
+        cutoff = time.time() - 48 * 3600
         try:
             self._db.execute(
                 "DELETE FROM session_events WHERE session_id IN "
@@ -539,7 +539,7 @@ class SessionManager:
         asyncio.create_task(self._drain(sess))
         return await self._await_pending_event(sess, item)
 
-    def cleanup_idle(self, max_idle_seconds: float = 6 * 3600) -> int:
+    def cleanup_idle(self, max_idle_seconds: float = 48 * 3600) -> int:
         now = time.monotonic()
         stale = [sid for sid, s in self.sessions.items() if now - s.last_touch > max_idle_seconds and not s.pending]
         for sid in stale:

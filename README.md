@@ -36,7 +36,7 @@ LLM_FALLBACK_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-20b
 LLM_VOTES=1
 ```
 
-Start the server (single worker required for in-memory session state):
+Start the server (single worker required for asyncio sequence ordering, gap-timer coordination, and single-writer SQLite WAL consistency):
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
@@ -60,14 +60,18 @@ python tools/load.py http://127.0.0.1:8000
    - `LLM_MODEL=openai/gpt-oss-120b`
    - `LLM_FALLBACK_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-20b`
    - `LLM_VOTES=1`
+   - `SESSION_DB_PATH=/data/nightwatch_sessions.db` (auto-detected if `/data` volume is mounted; explicit env var recommended)
+   - `RULE_CACHE_PATH=/data/nightwatch_rule_cache.json`
 3. In Railway **Settings**:
-   - Ensure **1 replica** (single in-memory instance).
+   - Attach a **Persistent Volume** mounted at **`/data`** so SQLite session state (`sessions_meta` + `session_events`) and compiled rule cache survive container restarts and container replacement.
+   - Ensure **1 replica** (required for per-session asyncio ordering, gap-timeout coordination, and single-writer SQLite WAL integrity).
    - Keep **Serverless / App Sleeping OFF**.
    - Click **Generate Domain** for the public HTTPS URL.
 4. Run `python tools/replay.py <RAILWAY_URL>` and `python tools/load.py <RAILWAY_URL>`.
-5. Before **10:00 PM BST**, submit the form and **turn off Auto-Deploy** in Railway so no restarts happen during the 48-hour evaluation window.
+5. Before **10:00 PM BST**, submit the form and **turn off Auto-Deploy** in Railway so no unrequested redeploys interrupt the 48-hour evaluation window.
 
 ## AI Tools & Libraries Credited
-- **AI Coding Assistant:** Antigravity
+- **AI Coding & Verification Assistant:** Antigravity
+- **AI Code Audit / Adversarial Review:** Codex (used strictly for code/specification review; no files modified by Codex)
 - **LLM API:** Groq (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`)
-- **Open-Source Libraries:** FastAPI, Uvicorn, HTTPX, python-dotenv, pytest
+- **Open-Source Libraries:** FastAPI, Uvicorn, HTTPX, python-dotenv, SQLite, pytest

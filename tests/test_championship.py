@@ -941,3 +941,48 @@ def test_nwr7_duplicate_rule_id_rejected() -> None:
         )
         resp = client.post("/decide", json=rs)
         assert resp.status_code == 400 and resp.json() == {"error": "INVALID_FIELD"}
+
+
+def test_storage_dir_env_override_and_48h_retention(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify NIGHTWATCH_DATA_DIR override for durable storage and >6h (48h window) retention."""
+    from app.main import _default_storage_dir
+
+    custom_dir = tmp_path / "durable_mount"
+    custom_dir.mkdir()
+    monkeypatch.setenv("NIGHTWATCH_DATA_DIR", str(custom_dir))
+    assert _default_storage_dir() == custom_dir
+
+    # Sessions idle for 12h (< 48h window) remain persisted across restart
+    db_file = custom_dir / "nightwatch_sessions.db"
+
+    async def ok_c(_: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    async def check_retention() -> None:
+        sm1 = SessionManager(compile_fn=ok_c, db_path=db_file)
+        try:
+            await sm1.handle_event(_make_base_session_start("S-12H", []))
+            assert sm1._db is not None
+            # Backdate updated_at to 12 hours ago (well past old 6h cutoff, within 48h window)
+            sm1._db.execute("UPDATE sessions_meta SET updated_at = ? WHERE session_id = ?", (time.time() - 12 * 3600, "S-12H"))
+        finally:
+            sm1.close()
+
+        sm2 = SessionManager(compile_fn=ok_c, db_path=db_file)
+        try:
+            assert "S-12H" in sm2.sessions
+            assert sm2.cleanup_idle() == 0
+        finally:
+            sm2.close()
+
+    asyncio.run(check_retention())
+
+
+def test_large_payload_over_2mib_not_rejected_as_malformed_json() -> None:
+    """Confirm no undocumented 2 MiB body cap rejects valid JSON payloads."""
+    with TestClient(app) as client:
+        big_memo = "A" * (2_200_000)
+        tr = _make_transfer("S-UNKNOWN-BIG", 2, "2026-12-10T23:55:00+06:00", memo=big_memo)
+        resp = client.post("/decide", json=tr)
+        # Should reach validation -> UNKNOWN_SESSION, NOT 400 MALFORMED_JSON
+        assert resp.status_code == 400 and resp.json() == {"error": "UNKNOWN_SESSION"}
