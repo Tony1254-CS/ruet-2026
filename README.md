@@ -1,31 +1,53 @@
-# Night Watch — BYTE CITY AI Hackathon (Mission 01)
+# Night Watch — Real-Time Banking Fraud Rule Engine
 
-Real-time fraud rule engine HTTP service for **Byte City Bank** (`GET /health` and `POST /decide`).
+**BYTE CITY AI Hackathon · RUET CSE Fest 2K27 (Mission 01 — Online Preliminary)**
+
+Night Watch is a real-time, stateful fraud detection and ledger enforcement HTTP API for **Byte City Bank**. It compiles spoken-English fraud rulesets into deterministic ASTs on the fly, enforces strict per-session sequence ordering under out-of-order and duplicate delivery, maintains linearizable account balances, holds, and freezes across concurrent bursts, and persists active session state across container restarts.
+
+## Live Deployment
+
+- **Base URL:** `https://web-production-cf5df755.up.railway.app`
+- **Health Check:** [`GET /health`](https://web-production-cf5df755.up.railway.app/health) → `200 {"status": "ok"}`
+- **Decision Endpoint:** `POST /decide`
+
+---
+
+## Architecture Overview
+
+| Module | Responsibility |
+|---|---|
+| [`app/main.py`](app/main.py) | FastAPI ASGI application exposing `GET`/`HEAD /health` and `POST /decide`, strict UTF-8 JSON decoding (`MALFORMED_JSON`, rejecting `NaN`/`Infinity`), durable `/data` storage auto-detection, and 48-hour idle session cleanup. |
+| [`app/validate.py`](app/validate.py) | Boundary schema, type (`bool != int`), `+06:00` Dhaka timestamp, calendar date, monotonic `ts` ordering, enum, account ownership, self-directed `INTERNAL` transfer, and `SESSION_END` validation (`400` errors never mutate state or consume a sequence slot) plus extra-field sanitization (`sanitize_event`). |
+| [`app/session.py`](app/session.py) | Per-`session_id` isolation, strict `seq` ordering, out-of-order buffering with arrival-anchored `gap_timeout_ms` skipping in O(1) interval ranges (`409 STALE_SEQ`), sanitized idempotent duplicate replay (including `422`), `409 PAYLOAD_MISMATCH`, timeout-safe `422` commit handling, and incremental SQLite WAL persistence (`sessions_meta` + `session_events`). |
+| [`app/engine.py`](app/engine.py) | 7-step banking decision pipeline (money-in credit, frozen account guard, funds check, rule engine sorted by `(priority, id)` code-point order, per-Dhaka-hour hold capacity, account freeze actions, balance & `INTERNAL` transfer ledger) and `ANALYST_VERDICT` hold release/capture + confirmed-fraud payee tracking. |
+| [`app/features.py`](app/features.py) | All 8 built-in facts and 49 keyword-table `f.*` historical features with boundary-inclusive `[t - W, t]` windows, arbitrary-precision integer arithmetic, and Dhaka (`+06:00`) calendar/hour semantics. |
+| [`app/evaluator.py`](app/evaluator.py) | Strict JSON type-aware condition AST evaluator (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any` with Unicode NFC + lowercasing, `is_missing`, `all`, `any`, `not`). |
+| [`app/compiler.py`](app/compiler.py), [`app/llm.py`](app/llm.py), [`app/prompt.txt`](app/prompt.txt), [`app/fallback_parser.py`](app/fallback_parser.py) | Chunked parallel batch rule compiler (max 3 rules/call, `5.2s` budget with `0.35s` fallback reserve), deterministic §1.7 outcome & NFC literal verification, tier-safe multi-key/multi-model rate-limit bucket tracking, disk-backed rule caching, and a deterministic recursive-descent §1.7 fallback parser. |
+
+---
 
 ## Tech Stack
-- **Language:** Python 3.12 / 3.13 (arbitrary-precision integers for >32-bit amounts/thresholds)
-- **Web Framework / ASGI Server:** FastAPI + Uvicorn (single worker `--workers 1`, asyncio per-session serialization + incremental SQLite WAL session persistence via `SESSION_DB_PATH`)
-- **HTTP Client:** HTTPX (`httpx.AsyncClient`)
-- **Testing:** pytest
-- **LLM Compiler:** Groq OpenAI-compatible Chat Completions API (`openai/gpt-oss-120b` primary, `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` fallbacks), multi-key/multi-model rate-limit bucket tracking, chunked per-ruleset batch compilation, plus a last-resort deterministic §1.7 fallback parser (`app/fallback_parser.py`)
 
-## Architecture
-- `app/main.py`: FastAPI endpoints (`GET`/`HEAD /health`, `POST /decide`), raw JSON body decoding (`MALFORMED_JSON`, rejecting `NaN`/`Infinity`), SQLite WAL session wiring, idle session eviction.
-- `app/validate.py`: Strict schema, type (`bool` != `int`), timestamp (`+06:00`), calendar date, `SESSION_START` `seq=1`, unique accounts/customers/rule IDs, self-directed `INTERNAL` transfer rejection, enum, session, and account validation (`400` errors without mutating state).
-- `app/session.py`: Per-`session_id` isolation, `seq` ordering, out-of-order buffering with arrival-anchored `gap_timeout_ms` skip in O(1) interval ranges (`409 STALE_SEQ`), `SESSION_END` post-end draining guard, idempotent duplicate replay (including `422`), `409 PAYLOAD_MISMATCH`, timeout-safe cancellation, and incremental SQLite WAL persistence (`sessions_meta` + `session_events`).
-- `app/engine.py`: 7-step decision pipeline (money-in, frozen account, funds check, rule evaluation sorted by `(priority, id)`, hold capacity per Dhaka hour, freeze actions, balance & internal transfer ledger, and `ANALYST_VERDICT` handling).
-  - **Multi-rule combination (`combine()`):** If multiple enabled rules match before a `stop` rule, `decision` takes the strictest severity (`DECLINE > HOLD > APPROVE`) and `reason_codes` collects matched reasons in evaluation order (deduplicated, dropping `NONE` if any fraud reason matched).
-- `app/features.py`: All 8 built-in facts and 49 keyword-table `f.*` historical features with boundary-inclusive `[t - W, t]` windows.
-- `app/evaluator.py`: Strict JSON type-aware condition evaluator (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `contains_any` with Unicode NFC + lowercasing, `is_missing`).
-- `app/compiler.py`, `app/llm.py`, `app/prompt.txt`, `app/fallback_parser.py`: Chunked parallel batch rule compiler (max 3 rules/call, `5.2s` budget with `0.35s` fallback reserve), deterministic §1.7 outcome & literal verification, tier-safe multi-key/multi-model rate-limit cooldown & retry, plus a recursive-descent §1.7 deterministic fallback parser.
+- **Runtime:** Python 3.12+ (arbitrary-precision integers for `>32`-bit Taka amounts and thresholds)
+- **Web Framework & Server:** FastAPI + Uvicorn (`--workers 1` for single-process asyncio sequence ordering, gap-timer coordination, and single-writer SQLite WAL integrity)
+- **HTTP Client:** HTTPX (`httpx.AsyncClient`)
+- **Persistence:** SQLite in WAL mode (`SESSION_DB_PATH`) + atomic JSON rule cache (`RULE_CACHE_PATH`)
+- **LLM Compilation:** Groq OpenAI-compatible Chat Completions API (`openai/gpt-oss-120b` primary; `qwen/qwen3.8-27b` and `openai/gpt-oss-20b` fallbacks)
+- **Testing:** pytest
+
+---
 
 ## Setup & Run Locally
+
+### 1. Install Dependencies
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Create a `.env` file (never commit):
+### 2. Configure Environment
+
+Copy `.env.example` to `.env` (never commit `.env`):
 
 ```env
 LLM_PROVIDER=openai
@@ -36,42 +58,44 @@ LLM_FALLBACK_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-20b
 LLM_VOTES=1
 ```
 
-Start the server (single worker required for asyncio sequence ordering, gap-timer coordination, and single-writer SQLite WAL consistency):
+### 3. Start the Service
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-## Verification Tools
+---
+
+## Verification & Testing
 
 ```bash
+# Unit, adversarial, feature, and persistence test suite
 python -m pytest -q
+
+# Replay Night 0 practice fixture against local or deployed service
+python tools/replay.py https://web-production-cf5df755.up.railway.app
+
+# Concurrency, multi-gap, isolation, and burst load verification
+python tools/load.py https://web-production-cf5df755.up.railway.app
+
+# Rule compiler corpus evaluation
 python tools/eval_corpus.py openai/gpt-oss-120b --primary-only --batch 3 --pace 24
-python tools/replay.py http://127.0.0.1:8000
-python tools/load.py http://127.0.0.1:8000
 ```
 
-## Railway Deployment Checklist
-1. **New Project → Deploy from GitHub repo** (`Tony1254-CS/ruet-2026`). Railway uses `Dockerfile` and `railway.json` (`--workers 1`, `/health` check).
-2. Set environment variables:
-   - `LLM_PROVIDER=openai`
-   - `LLM_BASE_URL=https://api.groq.com/openai/v1`
-   - `LLM_API_KEYS=<key1>,<key2>`
-   - `LLM_MODEL=openai/gpt-oss-120b`
-   - `LLM_FALLBACK_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-20b`
-   - `LLM_VOTES=1`
-   - `SESSION_DB_PATH=/data/nightwatch_sessions.db` (auto-detected if `/data` volume is mounted; explicit env var recommended)
-   - `RULE_CACHE_PATH=/data/nightwatch_rule_cache.json`
-3. In Railway **Settings**:
-   - Attach a **Persistent Volume** mounted at **`/data`** so SQLite session state (`sessions_meta` + `session_events`) and compiled rule cache survive container restarts and container replacement.
-   - Ensure **1 replica** (required for per-session asyncio ordering, gap-timeout coordination, and single-writer SQLite WAL integrity).
-   - Keep **Serverless / App Sleeping OFF**.
-   - Click **Generate Domain** for the public HTTPS URL.
-4. Run `python tools/replay.py <RAILWAY_URL>` and `python tools/load.py <RAILWAY_URL>`.
-5. Before **10:00 PM BST**, submit the form and **turn off Auto-Deploy** in Railway so no unrequested redeploys interrupt the 48-hour evaluation window.
+---
 
-## AI Tools & Libraries Credited
-- **AI Coding & Verification Assistant:** Antigravity
-- **AI Code Audit / Adversarial Review:** Codex (used strictly for code/specification review; no files modified by Codex)
-- **LLM API:** Groq (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`)
-- **Open-Source Libraries:** FastAPI, Uvicorn, HTTPX, python-dotenv, SQLite, pytest
+## Deployment Configuration (Railway)
+
+- Built via [`Dockerfile`](Dockerfile) (`python:3.12-slim`) and configured via [`railway.json`](railway.json) (`--workers 1`, `numReplicas: 1`, `/health` check with `90s` timeout, `ON_FAILURE` restart policy).
+- Persistent Volume mounted at `/data` for durable SQLite WAL session state (`/data/nightwatch_sessions.db`) and compiled rule cache (`/data/nightwatch_rule_cache_v2.json`).
+- Serverless / App Sleeping disabled to maintain uptime across the 48-hour evaluation window.
+
+---
+
+## Credits & Disclosures
+
+Per BYTE CITY Official Rulebook §3.1 and §4.1, all open-source libraries, APIs, models, and AI coding assistants used in this project are disclosed below:
+
+- **AI Coding & Verification Assistants:** Antigravity, Codex (used for specification/code review)
+- **Hosted AI API & Models:** Groq API (`openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`)
+- **Open-Source Frameworks & Libraries:** FastAPI, Starlette, Pydantic, Uvicorn, HTTPX, python-dotenv, SQLite (Python standard library `sqlite3`), pytest
