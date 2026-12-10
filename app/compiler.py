@@ -592,12 +592,15 @@ class RuleCompiler:
                         batch_rules[i : i + MAX_BATCH_SIZE]
                         for i in range(0, len(batch_rules), MAX_BATCH_SIZE)
                     ]
-                    chunk_results = await asyncio.gather(
-                        *(
-                            self._call_batch_llm(chunk, deadline=deadline, preferred_pair_idx=chunk_idx)
-                            for chunk_idx, chunk in enumerate(chunks)
+                    chunk_results = await asyncio.wait_for(
+                        asyncio.gather(
+                            *(
+                                self._call_batch_llm(chunk, deadline=deadline, preferred_pair_idx=chunk_idx)
+                                for chunk_idx, chunk in enumerate(chunks)
+                            ),
+                            return_exceptions=True,
                         ),
-                        return_exceptions=True,
+                        timeout=max(0.2, deadline - time.monotonic()),
                     )
                     for chunk_idx, cr in enumerate(chunk_results):
                         if isinstance(cr, Exception):
@@ -654,6 +657,7 @@ class RuleCompiler:
             for text, fut in seen_texts_in_batch.items():
                 if not fut.done():
                     fut.set_exception(exc)
+                    fut.exception()
             return None
         finally:
             for text, fut in seen_texts_in_batch.items():

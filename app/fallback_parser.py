@@ -165,11 +165,17 @@ def _extract_op_val(clause: str, quotes: list[str], default_bool: Optional[bool]
     cleaned = re.sub(r"of \d+\s*taka or more", "", cleaned, flags=re.I)
     clow = cleaned.lower()
 
-    m_gte = re.search(r"(?:at least\s+(-?\d+)|(-?\d+)\s*(?:taka|minutes|mins|days)?\s*or more)", clow)
+    m_gte = re.search(
+        r"(?:at least\s+(-?\d+)|(-?\d+)\s*(?:taka|minutes|mins|days|times|hours)?\s*or more)",
+        clow,
+    )
     if m_gte:
         return "gte", int(m_gte.group(1) or m_gte.group(2))
 
-    m_lte = re.search(r"(?:(?:no more than|at most)\s+(-?\d+)|(-?\d+)\s*(?:taka|minutes|mins|days)?\s*(?:ago\s+)?or less)", clow)
+    m_lte = re.search(
+        r"(?:(?:no more than|at most)\s+(-?\d+)|(-?\d+)\s*(?:taka|minutes|mins|days|times|hours)?\s*(?:ago\s+)?or less)",
+        clow,
+    )
     if m_lte:
         return "lte", int(m_lte.group(1) or m_lte.group(2))
 

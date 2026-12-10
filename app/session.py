@@ -385,7 +385,15 @@ class SessionManager:
                 sess.pending.pop(item.seq, None)
                 if item.compile_task is not None and not item.compile_task.done():
                     item.compile_task.cancel()
-                if sess.pending and sess.next_seq not in sess.pending and not sess.draining:
+                if item.seq == 1:
+                    self._cancel_gap_timer(sess)
+                    self.sessions.pop(sess.session_id, None)
+                    if self._db is not None:
+                        try:
+                            self._db.execute("DELETE FROM sessions WHERE session_id = ?", (sess.session_id,))
+                        except Exception:
+                            pass
+                elif sess.pending and sess.next_seq not in sess.pending and not sess.draining:
                     self._arm_gap_timer(sess)
             raise
 
@@ -423,8 +431,10 @@ class SessionManager:
         compile_task: Optional[asyncio.Task[Optional[list[dict[str, Any]]]]] = None
         if etype == "SESSION_START":
             compile_task = asyncio.create_task(self.compile_fn(clean_payload["config"]["rules"]))
+            compile_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         elif etype == "RULES_UPDATE":
             compile_task = asyncio.create_task(self.compile_fn(clean_payload["rules"]))
+            compile_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
 
         item = PendingEvent(
             seq=seq,

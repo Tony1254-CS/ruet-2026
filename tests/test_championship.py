@@ -665,3 +665,89 @@ def test_nw06_session_survives_restart_via_sqlite(tmp_path: Path) -> None:
 
     ev2, body2 = asyncio.run(phase1())
     asyncio.run(phase2(ev2, body2))
+
+
+def test_session_start_timeout_leaves_no_ghost_session(tmp_path: Path) -> None:
+    """Deep-check bugfix: timed-out SESSION_START (seq=1) cleans up so seq=2 gets UNKNOWN_SESSION."""
+    from app.validate import ValidationError, validate_event
+
+    async def run() -> None:
+        async def slow_start(_: dict[str, Any]) -> list[dict[str, Any]]:
+            await asyncio.sleep(0.3)
+            return []
+
+        sm = SessionManager(compile_fn=slow_start, db_path=tmp_path / "ghost.db", request_timeout_s=0.1)
+        try:
+            sid = "S-GHOST"
+            try:
+                await sm.handle_event(_make_base_session_start(sid, []))
+                assert False, "Expected TimeoutError"
+            except asyncio.TimeoutError:
+                pass
+            assert sid not in sm.sessions
+            tr2 = _make_transfer(sid, 2, "2026-12-10T23:56:00+06:00")
+            try:
+                validate_event(tr2, sm.get_session_validation_info)
+                assert False, "Expected UNKNOWN_SESSION"
+            except ValidationError as exc:
+                assert exc.status == 400 and exc.code == "UNKNOWN_SESSION"
+        finally:
+            sm.close()
+
+    asyncio.run(run())
+
+
+def test_all_49_features_and_8_builtins_computed_non_crashing() -> None:
+    """Verify all 57 keywords (8 built-ins + 49 features) compute cleanly against rich multi-type history."""
+    from app.features import ALL_KEYWORDS, BUILTIN_FACTS, FEATURE_SPECS, parse_ts_epoch
+
+    assert len(BUILTIN_FACTS) == 8
+    assert len(FEATURE_SPECS) == 49
+    assert len(ALL_KEYWORDS) == 57
+
+    t0 = "2026-12-10T22:00:00+06:00"
+    cust = _make_customer("C-1")
+    history = [
+        (parse_ts_epoch("2026-12-10T21:50:00+06:00"), {"session_id": "S-ALL", "seq": 2, "type": "SIM_SWAP", "ts": "2026-12-10T21:50:00+06:00", "customer": cust}),
+        (parse_ts_epoch("2026-12-10T21:51:00+06:00"), {"session_id": "S-ALL", "seq": 3, "type": "DEVICE_CHANGE", "ts": "2026-12-10T21:51:00+06:00", "customer": cust, "old_device_id": "D-0", "new_device_id": "D-1"}),
+        (parse_ts_epoch("2026-12-10T21:52:00+06:00"), {"session_id": "S-ALL", "seq": 4, "type": "PASSWORD_RESET", "ts": "2026-12-10T21:52:00+06:00", "customer": cust, "device_id": "D-1", "method": "CALL_CENTER"}),
+        (parse_ts_epoch("2026-12-10T21:53:00+06:00"), {"session_id": "S-ALL", "seq": 5, "type": "LOGIN", "ts": "2026-12-10T21:53:00+06:00", "customer": cust, "device_id": "D-1", "geo": "Dhaka", "success": False}),
+        (parse_ts_epoch("2026-12-10T21:54:00+06:00"), {"session_id": "S-ALL", "seq": 6, "type": "LOGIN", "ts": "2026-12-10T21:54:00+06:00", "customer": cust, "device_id": "D-1", "geo": "Dhaka", "success": True}),
+        (parse_ts_epoch("2026-12-10T21:55:00+06:00"), {"session_id": "S-ALL", "seq": 7, "type": "BENEFICIARY_ADD", "ts": "2026-12-10T21:55:00+06:00", "customer": cust, "beneficiary": {"account_id": "X-9", "bank": "B", "name": "N"}}),
+        (parse_ts_epoch("2026-12-10T21:56:00+06:00"), {"session_id": "S-ALL", "seq": 8, "type": "TRANSFER", "ts": "2026-12-10T21:56:00+06:00", "customer": cust, "account_id": "A-1", "amount": 12000, "rail": "NPSB", "device_id": "D-1", "geo": "Dhaka", "counterparty": {"account_id": "X-9", "bank": "B", "name": "N", "first_seen": None}, "memo": "test1"}),
+        (parse_ts_epoch("2026-12-10T21:57:00+06:00"), {"session_id": "S-ALL", "seq": 9, "type": "MFS_CASHOUT", "ts": "2026-12-10T21:57:00+06:00", "customer": cust, "account_id": "A-1", "amount": 10000, "agent_id": "AG-1", "geo": "Dhaka", "memo": "cash"}),
+        (parse_ts_epoch("2026-12-10T21:58:00+06:00"), {"session_id": "S-ALL", "seq": 10, "type": "BILL_PAY", "ts": "2026-12-10T21:58:00+06:00", "customer": cust, "account_id": "A-1", "amount": 500, "biller_category": "GAS"}),
+        (parse_ts_epoch("2026-12-10T21:59:00+06:00"), {"session_id": "S-ALL", "seq": 11, "type": "CARD_TXN", "ts": "2026-12-10T21:59:00+06:00", "customer": cust, "account_id": "A-1", "amount": 50, "card_id": "CRD-1", "merchant": {"id": "M-1", "category": "GROCERY", "country": "BD"}, "entry_mode": "POS"}),
+    ]
+    tr_cur = _make_transfer("S-ALL", 12, t0, amount=4000, first_seen=None, memo="cur")
+    facts_tr = compute_needed_facts(set(ALL_KEYWORDS), tr_cur, 50000, history, {"X-9"})
+    assert set(facts_tr.keys()) == ALL_KEYWORDS
+    assert facts_tr["f.mins_since_sim_swap"] == 10
+    assert facts_tr["f.mins_since_device_change"] == 9
+    assert facts_tr["f.new_device"] == "D-1"
+    assert facts_tr["f.last_reset_method"] == "CALL_CENTER"
+    assert facts_tr["f.failed_25m"] == 1
+    assert facts_tr["f.dev_fail_30m"] == 1
+    assert facts_tr["f.dev_big_60m"] == 1
+    assert facts_tr["f.last_memo"] == "test1"
+    assert facts_tr["f.last_out_memo"] == "cash"
+    assert facts_tr["f.out_count_10m"] == 4
+    assert facts_tr["f.out_sum_30m"] == 22550
+    assert facts_tr["f.out_sum_30m_inc"] == 26550
+    assert facts_tr["f.out_new_sum_90m"] == 12000
+    assert facts_tr["f.tr_max_60m"] == 12000
+    assert facts_tr["f.bills_20m"] == 1
+    assert facts_tr["f.cashouts_10m"] == 1
+    assert facts_tr["f.cash_max_45m"] == 10000
+    assert facts_tr["f.senders_15m"] == 1
+    assert facts_tr["f.payers_60m"] == 1
+    assert facts_tr["counterparty.confirmed_fraud"] is True
+    assert facts_tr["counterparty.mins_since_beneficiary_add"] == 5
+
+    # Check card-keyed and agent-keyed features when current event carries card_id / agent_id
+    card_cur = {"session_id": "S-ALL", "seq": 13, "type": "CARD_TXN", "ts": t0, "customer": cust, "account_id": "A-1", "amount": 200, "card_id": "CRD-1", "merchant": {"id": "M-1", "category": "GROCERY", "country": "BD"}, "entry_mode": "POS"}
+    facts_c = compute_needed_facts({"f.card_cnt_5m", "f.card_count_10m", "f.card_txn_15m", "f.card_30m", "f.small_card_10m", "f.card_max_30m", "f.card_max_120m"}, card_cur, 50000, history, set())
+    assert facts_c["f.card_cnt_5m"] == 1
+    assert facts_c["f.small_card_10m"] == 1
+    assert facts_c["f.card_max_30m"] == 50
+    assert facts_c["f.card_max_120m"] == 200

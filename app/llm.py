@@ -186,8 +186,9 @@ class LLMClient:
             raise _RateLimitError(resp.headers)
         if resp.status_code == 400 and use_json_format:
             logger.warning("LLM 400 with json_object (%s): %s", model, resp.text[:250])
+            retry_timeout = min(timeout_s, 2.5)
             return await self._call_openai_compat(
-                key, model, system_prompt, user_prompt, timeout_s, max_tokens, use_json_format=False
+                key, model, system_prompt, user_prompt, retry_timeout, max_tokens, use_json_format=False
             )
         if resp.status_code >= 400:
             logger.warning("LLM HTTP %d (%s): %s", resp.status_code, model, resp.text[:250])
@@ -293,8 +294,9 @@ class LLMClient:
                             key, model, system_prompt, user_prompt, timeout_s, max_tokens
                         )
                     else:
+                        use_json = timeout_s > 1.5
                         content, prompt_tokens, headers = await self._call_openai_compat(
-                            key, model, system_prompt, user_prompt, timeout_s, max_tokens
+                            key, model, system_prompt, user_prompt, timeout_s, max_tokens, use_json_format=use_json
                         )
                     self._update_headers(pair, headers)
                     latency_ms = int((time.monotonic() - t0) * 1000)
