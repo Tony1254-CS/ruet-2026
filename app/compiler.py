@@ -10,6 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
+from app.fallback_parser import compile_rule_deterministic
 from app.features import ALL_KEYWORDS
 from app.llm import LLMClient
 
@@ -445,7 +446,13 @@ class RuleCompiler:
 
                 if missing:
                     async def _compile_missing(i: int, rm: dict[str, Any]) -> None:
-                        base = await self._compile_single_uncached(rm, deadline, votes)
+                        try:
+                            base = await self._compile_single_uncached(rm, deadline, votes)
+                        except Exception as llm_exc:
+                            fb = compile_rule_deterministic(rm)
+                            if fb is None:
+                                raise llm_exc
+                            base = normalise_compiled_rule(fb, rm)
                         results_by_idx[i] = _with_meta(base, rm)
                         f = seen_texts_in_batch[rm["text"]]
                         if not f.done():
