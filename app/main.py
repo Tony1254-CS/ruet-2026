@@ -35,7 +35,7 @@ def _default_storage_dir() -> Path:
 
 
 _STORAGE_DIR = _default_storage_dir()
-_DEFAULT_CACHE = Path(os.getenv("RULE_CACHE_PATH", str(_STORAGE_DIR / "nightwatch_rule_cache.json")))
+_DEFAULT_CACHE = Path(os.getenv("RULE_CACHE_PATH", str(_STORAGE_DIR / "nightwatch_rule_cache_v2.json")))
 _DEFAULT_SESSION_DB = Path(os.getenv("SESSION_DB_PATH", str(_STORAGE_DIR / "nightwatch_sessions.db")))
 compiler = RuleCompiler(cache_path=_DEFAULT_CACHE)
 session_manager = SessionManager(compile_fn=compiler.compile_ruleset, db_path=_DEFAULT_SESSION_DB)

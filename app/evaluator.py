@@ -3,6 +3,8 @@ from __future__ import annotations
 import unicodedata
 from typing import Any
 
+from app.features import EVENT_FIELD_KEYWORDS
+
 _MISSING = object()
 
 
@@ -42,6 +44,8 @@ def _nfc_lower(s: str) -> str:
 
 def resolve_fact(fact_name: str, event: dict[str, Any], facts: dict[str, Any]) -> Any:
     if fact_name.startswith("event."):
+        if fact_name not in EVENT_FIELD_KEYWORDS:
+            return _MISSING
         parts = fact_name.split(".")[1:]
         cur: Any = event
         for p in parts:

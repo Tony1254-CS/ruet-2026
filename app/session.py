@@ -371,7 +371,13 @@ class SessionManager:
 
         if etype in ("SESSION_START", "RULES_UPDATE"):
             assert item.compile_task is not None
-            compiled = await item.compile_task
+            try:
+                compiled = await item.compile_task
+            except asyncio.CancelledError:
+                cur = asyncio.current_task()
+                if not item.compile_task.cancelled() or (cur is not None and cur.cancelling()):
+                    raise
+                compiled = None
             if item.aborted:
                 return 504, {"error": "TIMEOUT"}
             item.started = True
@@ -474,6 +480,18 @@ class SessionManager:
         try:
             return await asyncio.wait_for(asyncio.shield(item.future), timeout=self.request_timeout_s)
         except asyncio.TimeoutError:
+            if (
+                item.payload["type"] in ("SESSION_START", "RULES_UPDATE")
+                and item.seq == sess.next_seq
+                and not item.future.done()
+                and not item.aborted
+            ):
+                if item.compile_task is not None and not item.compile_task.done():
+                    item.compile_task.cancel()
+                try:
+                    return await asyncio.wait_for(asyncio.shield(item.future), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
             item.waiters -= 1
             if item.waiters <= 0 and not item.future.done() and not item.started:
                 item.aborted = True

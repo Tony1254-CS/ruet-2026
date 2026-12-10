@@ -424,6 +424,47 @@ for _n in (15, 30, 60, 90):
 
 ALL_KEYWORDS = BUILTIN_FACTS | set(FEATURE_SPECS.keys())
 
+EVENT_FIELD_KEYWORDS = frozenset(
+    {
+        "event.type",
+        "event.amount",
+        "event.account_id",
+        "event.customer.id",
+        "event.customer.segment",
+        "event.customer.age_band",
+        "event.customer.account_age_days",
+        "event.customer.last_active_days",
+        "event.customer.avg_monthly_out",
+        "event.customer.home_geo",
+        "event.geo",
+        "event.device_id",
+        "event.rail",
+        "event.memo",
+        "event.counterparty.account_id",
+        "event.counterparty.bank",
+        "event.counterparty.name",
+        "event.counterparty.first_seen",
+        "event.agent_id",
+        "event.card_id",
+        "event.merchant.id",
+        "event.merchant.category",
+        "event.merchant.country",
+        "event.entry_mode",
+        "event.biller_category",
+        "event.source",
+        "event.source_country",
+        "event.success",
+        "event.old_device_id",
+        "event.new_device_id",
+        "event.method",
+        "event.beneficiary.account_id",
+        "event.beneficiary.bank",
+        "event.beneficiary.name",
+        "event.ref_seq",
+        "event.verdict",
+    }
+)
+
 
 def compute_builtin(
     name: str,

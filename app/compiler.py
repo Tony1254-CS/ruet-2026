@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.fallback_parser import _extract_outcome, compile_rule_deterministic
-from app.features import ALL_KEYWORDS
+from app.features import ALL_KEYWORDS, EVENT_FIELD_KEYWORDS
 from app.llm import LLMClient
 
 logger = logging.getLogger("nightwatch.compiler")
@@ -223,11 +223,7 @@ def _verify_and_heal_rule(compiled: dict[str, Any], rule_text: str) -> dict[str,
 
 
 def _is_allowed_fact(fact: str) -> bool:
-    if fact in ALL_KEYWORDS:
-        return True
-    if fact.startswith("event.") and len(fact) > 6 and ".." not in fact and "[" not in fact:
-        return True
-    return False
+    return fact in ALL_KEYWORDS or fact in EVENT_FIELD_KEYWORDS
 
 
 def _normalise_condition(cond: Any, depth: int = 0) -> dict[str, Any]:

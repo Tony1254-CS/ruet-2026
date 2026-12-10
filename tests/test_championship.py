@@ -480,18 +480,26 @@ def test_nw01_timed_out_event_never_mutates_ledger(tmp_path: Path) -> None:
             await asyncio.sleep(0.02)
             t_tr = asyncio.create_task(sm.handle_event(tr4))
 
-            # Both should time out at 0.15s
-            for task in (t_tr, t_ru):
-                try:
-                    await task
-                    assert False, "Expected asyncio.TimeoutError"
-                except asyncio.TimeoutError:
-                    pass
+            # seq=2 RULES_UPDATE takes seq's turn with 422 on timeout; seq=4 behind gap still times out
+            try:
+                ru_res = await t_ru
+            except asyncio.TimeoutError:
+                ru_res = None
+            if ru_res is not None:
+                assert ru_res == (422, {"error": "COMPILATION_FAILED"})
+
+            try:
+                await t_tr
+                assert False, "Expected asyncio.TimeoutError"
+            except asyncio.TimeoutError:
+                pass
 
             # Even after waiting well past compile + gap window, timed-out transfer MUST NOT debit A-1
             await asyncio.sleep(0.55)
             sess = sm.sessions[sid]
             assert sess.avail["A-1"] == 1000
+            assert sess.responses[2][0] == 422
+            assert sess.next_seq == 3
             assert 4 not in sess.responses
             assert 4 not in sess.pending
         finally:
@@ -568,8 +576,8 @@ def test_nw04_self_directed_internal_transfer_rejected() -> None:
         assert r2.status_code == 400 and r2.json() == {"error": "INVALID_FIELD"}
 
 
-def test_nw05_duplicate_account_or_customer_in_config_rejected() -> None:
-    """NW-05: Duplicate account_id or customer_id in SESSION_START config.accounts must be rejected."""
+def test_nw05_duplicate_account_rejected_shared_customer_allowed() -> None:
+    """NW-05: Duplicate account_id is rejected, while distinct accounts sharing a customer_id are allowed."""
     with TestClient(app) as client:
         dup_acct = _make_base_session_start(
             "S-NW05-A",
@@ -582,7 +590,7 @@ def test_nw05_duplicate_account_or_customer_in_config_rejected() -> None:
         r_a = client.post("/decide", json=dup_acct)
         assert r_a.status_code == 400 and r_a.json() == {"error": "INVALID_FIELD"}
 
-        dup_cust = _make_base_session_start(
+        shared_cust = _make_base_session_start(
             "S-NW05-C",
             [],
             accounts=[
@@ -590,8 +598,34 @@ def test_nw05_duplicate_account_or_customer_in_config_rejected() -> None:
                 {"account_id": "A-2", "customer_id": "C-1", "balance": 2000},
             ],
         )
-        r_c = client.post("/decide", json=dup_cust)
-        assert r_c.status_code == 400 and r_c.json() == {"error": "INVALID_FIELD"}
+        r_c = client.post("/decide", json=shared_cust)
+        assert r_c.status_code == 200 and r_c.json()["decision"] == "ACK"
+
+        tr_a2 = _make_transfer(
+            "S-NW05-C",
+            2,
+            "2026-12-10T23:56:00+06:00",
+            amount=500,
+            acct="A-2",
+            cid="C-1",
+        )
+        r_tr2 = client.post("/decide", json=tr_a2)
+        assert r_tr2.status_code == 200
+        assert r_tr2.json()["decision"] == "APPROVE"
+        assert r_tr2.json()["balance_after"] == 1500
+
+        tr_a1 = _make_transfer(
+            "S-NW05-C",
+            3,
+            "2026-12-10T23:57:00+06:00",
+            amount=300,
+            acct="A-1",
+            cid="C-1",
+        )
+        r_tr1 = client.post("/decide", json=tr_a1)
+        assert r_tr1.status_code == 200
+        assert r_tr1.json()["decision"] == "APPROVE"
+        assert r_tr1.json()["balance_after"] == 700
 
 
 def test_nw06_session_survives_restart_via_sqlite(tmp_path: Path) -> None:
@@ -671,9 +705,9 @@ def test_nw06_session_survives_restart_via_sqlite(tmp_path: Path) -> None:
     asyncio.run(phase2(ev2, body2))
 
 
-def test_session_start_timeout_leaves_no_ghost_session(tmp_path: Path) -> None:
-    """Deep-check bugfix: timed-out SESSION_START (seq=1) cleans up so seq=2 gets UNKNOWN_SESSION."""
-    from app.validate import ValidationError, validate_event
+def test_session_start_timeout_takes_turn_with_422(tmp_path: Path) -> None:
+    """RL §1.8: Timed-out SESSION_START takes seq=1 with 422, retains config/empty rules, and uses default outcome."""
+    from app.validate import validate_event
 
     async def run() -> None:
         async def slow_start(_: dict[str, Any]) -> list[dict[str, Any]]:
@@ -682,19 +716,26 @@ def test_session_start_timeout_leaves_no_ghost_session(tmp_path: Path) -> None:
 
         sm = SessionManager(compile_fn=slow_start, db_path=tmp_path / "ghost.db", request_timeout_s=0.1)
         try:
-            sid = "S-GHOST"
-            try:
-                await sm.handle_event(_make_base_session_start(sid, []))
-                assert False, "Expected TimeoutError"
-            except asyncio.TimeoutError:
-                pass
-            assert sid not in sm.sessions
-            tr2 = _make_transfer(sid, 2, "2026-12-10T23:56:00+06:00")
-            try:
-                validate_event(tr2, sm.get_session_validation_info)
-                assert False, "Expected UNKNOWN_SESSION"
-            except ValidationError as exc:
-                assert exc.status == 400 and exc.code == "UNKNOWN_SESSION"
+            sid = "S-START-422"
+            start_ev = _make_base_session_start(sid, [])
+            st, body = await sm.handle_event(start_ev)
+            assert st == 422 and body == {"error": "COMPILATION_FAILED"}
+            assert sid in sm.sessions
+            sess = sm.sessions[sid]
+            assert sess.accounts == {"A-1", "A-2"}
+            assert not sess.rules
+            assert sess.default_outcome == {"decision": "APPROVE", "reason": "NONE"}
+            assert sess.next_seq == 2
+
+            dup_st, dup_body = await sm.handle_event(start_ev)
+            assert dup_st == 422 and dup_body == {"error": "COMPILATION_FAILED"}
+
+            tr2 = _make_transfer(sid, 2, "2026-12-10T23:56:00+06:00", amount=10000)
+            validate_event(tr2, sm.get_session_validation_info)
+            st2, body2 = await sm.handle_event(tr2)
+            assert st2 == 200
+            assert body2["decision"] == "APPROVE"
+            assert body2["balance_after"] == 90000
         finally:
             sm.close()
 

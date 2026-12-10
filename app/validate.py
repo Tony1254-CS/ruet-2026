@@ -225,16 +225,14 @@ def _validate_config(payload: dict[str, Any]) -> None:
     if not isinstance(accounts, list):
         raise ValidationError(400, "INVALID_FIELD")
     seen_accts: set[str] = set()
-    seen_custs: set[str] = set()
     for acc in accounts:
         if not isinstance(acc, dict):
             raise ValidationError(400, "INVALID_FIELD")
         aid = _require_str(acc, "account_id", non_empty=True)
-        cid = _require_str(acc, "customer_id", non_empty=True)
-        if aid in seen_accts or cid in seen_custs:
+        _require_str(acc, "customer_id", non_empty=True)
+        if aid in seen_accts:
             raise ValidationError(400, "INVALID_FIELD")
         seen_accts.add(aid)
-        seen_custs.add(cid)
         _require_int(acc, "balance", min_val=0)
     rs = _require_dict(cfg, "rules")
     _validate_ruleset(rs)

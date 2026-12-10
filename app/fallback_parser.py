@@ -20,32 +20,56 @@ _REASONS = [
 ]
 
 
+_PREFIXED_REASONS = [
+    ("as an account takeover", "ACCOUNT_TAKEOVER"),
+    ("as mule activity", "MULE_ACTIVITY"),
+    ("as a social engineering scam", "SOCIAL_ENGINEERING_SCAM"),
+    ("as card testing", "CARD_TESTING"),
+    ("as a dormant reactivation", "DORMANT_REACTIVATION"),
+    ("with no fraud reason", "NONE"),
+]
+
+
 def _extract_outcome(text: str) -> Optional[tuple[str, str, bool, bool]]:
-    low = text.lower()
-    if "decline it" in low or re.search(r"\bdecline\b", low):
-        decision = "DECLINE"
-    elif "hold it" in low or re.search(r"\bhold\b", low):
-        decision = "HOLD"
-    elif "approve it" in low or re.search(r"\bapprove\b", low):
-        decision = "APPROVE"
-    else:
-        return None
+    masked, _, _ = _mask(text)
+    low = masked.lower().replace("\u2019", "'")
+    low_d = re.sub(r"\b(?:these|those|things|following)\s+(?:all\s+)?holds?\b", " ", low)
+    low_d = re.sub(r"\bholds?\s*:", " ", low_d)
 
-    reason = None
-    for phrase, code in _REASONS:
-        if phrase in low:
-            reason = code
-            break
-    if reason is None:
+    found = set(re.findall(r"\b(approve|hold|decline)\s+it\b", low_d))
+    if len(found) > 1:
         return None
-
-    freeze = decision == "DECLINE" and "freeze the account" in low
-    if "don't check any further rules" in low or "do not check any further rules" in low:
-        stop = True
-    elif "keep checking the rest" in low:
-        stop = False
+    if len(found) == 1:
+        decision = next(iter(found)).upper()
     else:
+        inflected: set[str] = set()
+        if re.search(r"\b(?:approve[sd]?|approving)\b", low_d):
+            inflected.add("APPROVE")
+        if re.search(r"\b(?:decline[sd]?|declining)\b", low_d):
+            inflected.add("DECLINE")
+        if re.search(r"\b(?:hold|holding|held)\b", low_d):
+            inflected.add("HOLD")
+        if len(inflected) != 1:
+            return None
+        decision = next(iter(inflected))
+
+    prefixed_found = {code for phrase, code in _PREFIXED_REASONS if phrase in low}
+    if len(prefixed_found) == 1:
+        reason = next(iter(prefixed_found))
+    elif len(prefixed_found) > 1:
         return None
+    else:
+        bare_found = {code for phrase, code in _REASONS if phrase in low}
+        if len(bare_found) != 1:
+            return None
+        reason = next(iter(bare_found))
+
+    freeze = decision == "DECLINE" and bool(re.search(r"\bfreez(?:e|es|ing)\s+the\s+account\b", low))
+    stop_true = bool(re.search(r"\b(?:don't|do not)\s+check any further rules\b", low))
+    stop_false = "keep checking the rest" in low
+    if stop_true == stop_false:
+        return None
+    stop = stop_true
     return decision, reason, freeze, stop
 
 
@@ -205,6 +229,7 @@ def _extract_op_val(clause: str, quotes: list[str], default_bool: Optional[bool]
 def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, Any]:
     full = _unmask_str(clause, quotes, parens)
     low = full.lower().strip()
+    clow = clause.lower().strip()
 
     if "all of an empty list of conditions" in low:
         return {"all": []}
@@ -224,6 +249,10 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.customer.age_band", "op": op, "value": val}
 
+    if "segment" in clow:
+        op, val = _extract_op_val(clause, quotes)
+        return {"fact": "event.customer.segment", "op": op, "value": val}
+
     for seg_phrase, seg_val in (
         ("elderly customer", "ELDERLY"),
         ("student customer", "STUDENT"),
@@ -239,7 +268,7 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.customer.last_active_days", "op": op, "value": val}
 
-    if "account is" in low and "days old" in low:
+    if ("account is" in low and "days old" in low) or "account was opened" in clow:
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "event.customer.account_age_days", "op": op, "value": val}
 
@@ -365,13 +394,33 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": fact, "op": op, "value": val}
 
-    if "payee's bank" in low:
-        op, val = _extract_op_val(clause, quotes)
-        return {"fact": "event.counterparty.bank", "op": op, "value": val}
+    def _wrap_beneficiary_or_transfer(leaf: dict[str, Any]) -> dict[str, Any]:
+        if "beneficiary add" in clow or "saved a new payee" in clow:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "BENEFICIARY_ADD"}, leaf]}
+        if "it's a transfer" in clow or "it is a transfer" in clow or "this is a transfer" in clow:
+            return {"all": [{"fact": "event.type", "op": "eq", "value": "TRANSFER"}, leaf]}
+        return leaf
 
-    if "payee's name" in low:
+    # --- Beneficiary fields (MUST precede "payee's bank" / "payee's name") ---
+    for ben_phrase, ben_fact in (
+        ("saved payee's bank", "event.beneficiary.bank"),
+        ("beneficiary's bank", "event.beneficiary.bank"),
+        ("saved payee's name", "event.beneficiary.name"),
+        ("beneficiary's name", "event.beneficiary.name"),
+        ("saved payee", "event.beneficiary.account_id"),
+        ("beneficiary account", "event.beneficiary.account_id"),
+    ):
+        if ben_phrase in clow:
+            op, val = _extract_op_val(clause, quotes)
+            return _wrap_beneficiary_or_transfer({"fact": ben_fact, "op": op, "value": val})
+
+    if "payee's bank" in clow:
         op, val = _extract_op_val(clause, quotes)
-        return {"fact": "event.counterparty.name", "op": op, "value": val}
+        return _wrap_beneficiary_or_transfer({"fact": "event.counterparty.bank", "op": op, "value": val})
+
+    if "payee's name" in clow:
+        op, val = _extract_op_val(clause, quotes)
+        return _wrap_beneficiary_or_transfer({"fact": "event.counterparty.name", "op": op, "value": val})
 
     if "payee is new" in low:
         op, val = _extract_op_val(clause, quotes, default_bool=True)
@@ -389,6 +438,10 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         if "it's a transfer" in low or "it is a transfer" in low:
             return {"all": [{"fact": "event.type", "op": "eq", "value": "TRANSFER"}, leaf]}
         return leaf
+
+    if "date this customer first paid" in clow or ("first paid" in clow and "date" in clow):
+        op, val = _extract_op_val(clause, quotes)
+        return _wrap_beneficiary_or_transfer({"fact": "event.counterparty.first_seen", "op": op, "value": val})
 
     # --- Outgoing payments (count, sum, mins_since) MUST come before card/mfs/bill checks because "(transfers, MFS cash-outs, card payments or bill payments)" contains those words ---
     if "outgoing payment" in low:
@@ -516,32 +569,20 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         op, val = _extract_op_val(clause, quotes)
         return {"fact": "f.bills_20m", "op": op, "value": val}
 
-    # --- Rail ---
-    if "rail" in low or any(r in low for r in ("rtgs", "npsb", "beftn", "internal")):
-        if "is one of" in low or "is none of" in low:
-            op, val = _extract_op_val(clause, quotes)
-            return {"fact": "event.rail", "op": op, "value": val}
-        for rail in ("RTGS", "NPSB", "BEFTN", "INTERNAL"):
-            if rail.lower() in low:
-                leaf = {"fact": "event.rail", "op": "eq", "value": rail}
-                if "it is a transfer" in low or "it's a transfer" in low:
-                    return {"all": [{"fact": "event.type", "op": "eq", "value": "TRANSFER"}, leaf]}
-                return leaf
-        op, val = _extract_op_val(clause, quotes)
-        return {"fact": "event.rail", "op": op, "value": val}
-
     # --- Remaining §2 event.* fields ---
     for phrase, fkw in (
         ("average monthly outgoing", "event.customer.avg_monthly_out"),
         ("old device", "event.old_device_id"),
         ("new device", "event.new_device_id"),
-        ("saved payee's bank", "event.beneficiary.bank"),
-        ("beneficiary's bank", "event.beneficiary.bank"),
-        ("saved payee's name", "event.beneficiary.name"),
-        ("beneficiary's name", "event.beneficiary.name"),
-        ("saved payee", "event.beneficiary.account_id"),
-        ("beneficiary account", "event.beneficiary.account_id"),
         ("payee's account", "event.counterparty.account_id"),
+        ("customer's id", "event.customer.id"),
+        ("customer id", "event.customer.id"),
+        ("customer's own account", "event.account_id"),
+        ("account id", "event.account_id"),
+        ("account_id", "event.account_id"),
+        ("seq of the earlier event", "event.ref_seq"),
+        ("event the verdict is about", "event.ref_seq"),
+        ("referenced seq", "event.ref_seq"),
         ("merchant id", "event.merchant.id"),
         ("merchant's id", "event.merchant.id"),
         ("card id", "event.card_id"),
@@ -560,16 +601,28 @@ def _parse_leaf(clause: str, quotes: list[str], parens: list[str]) -> dict[str, 
         ("reset method", "event.method"),
         ("event type", "event.type"),
     ):
-        if phrase in low:
+        if phrase in clow:
             op, val = _extract_op_val(clause, quotes)
             leaf = {"fact": fkw, "op": op, "value": val}
-            if "salary credit" in low:
+            if "salary credit" in clow:
                 return {"all": [{"fact": "event.type", "op": "eq", "value": "SALARY_CREDIT"}, leaf]}
-            if "incoming remittance" in low:
+            if "incoming remittance" in clow:
                 return {"all": [{"fact": "event.type", "op": "eq", "value": "REMITTANCE_IN"}, leaf]}
-            if "this is a transfer" in low or "it is a transfer" in low or "it's a transfer" in low:
-                return {"all": [{"fact": "event.type", "op": "eq", "value": "TRANSFER"}, leaf]}
-            return leaf
+            return _wrap_beneficiary_or_transfer(leaf)
+
+    # --- Rail (checked on masked clause after specific event.* fields) ---
+    if "rail" in clow or any(re.search(rf"\b{r}\b", clow) for r in ("rtgs", "npsb", "beftn", "internal")):
+        if "is one of" in clow or "is none of" in clow:
+            op, val = _extract_op_val(clause, quotes)
+            return {"fact": "event.rail", "op": op, "value": val}
+        for rail in ("RTGS", "NPSB", "BEFTN", "INTERNAL"):
+            if re.search(rf"\b{rail.lower()}\b", clow):
+                leaf = {"fact": "event.rail", "op": "eq", "value": rail}
+                if "it is a transfer" in clow or "it's a transfer" in clow:
+                    return {"all": [{"fact": "event.type", "op": "eq", "value": "TRANSFER"}, leaf]}
+                return leaf
+        op, val = _extract_op_val(clause, quotes)
+        return {"fact": "event.rail", "op": op, "value": val}
 
     # --- Generic amount ---
     if "amount" in low:
