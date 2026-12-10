@@ -243,3 +243,137 @@ def test_emergency_fallback_parser_on_llm_failure() -> None:
         assert len(comp.cache) == 0
 
     asyncio.run(run())
+
+
+def test_mid_compile_duplicate_and_mismatch_and_compile_gap_isolation() -> None:
+    async def run() -> None:
+        async def slow_compile(rs: dict[str, Any]) -> Optional[list[dict[str, Any]]]:
+            if rs.get("version") == "R-SLOW":
+                await asyncio.sleep(0.35)
+            return []
+
+        sm = SessionManager(compile_fn=slow_compile)
+        assert (await sm.handle_event(_start("S-RACE", cap=1)))[0] == 200
+
+        # seq=2 RULES_UPDATE takes 0.35s; seq=4 buffered early; seq=3 arrives at 0.40s (50ms after compile ends)
+        u2 = {
+            "session_id": "S-RACE", "seq": 2, "type": "RULES_UPDATE",
+            "ts": "2026-12-10T22:01:00+06:00", "received_at": "2026-12-10T22:01:00+06:00",
+            "rules": {"version": "R-SLOW", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []},
+        }
+        t3 = {
+            "session_id": "S-RACE", "seq": 3, "type": "TRANSFER",
+            "ts": "2026-12-10T22:02:00+06:00", "received_at": "2026-12-10T22:02:00+06:00",
+            "customer": _cust(), "account_id": "A-1", "amount": 500, "rail": "NPSB",
+            "device_id": "D-1", "geo": "Dhaka",
+            "counterparty": {"account_id": "X-1", "bank": "B", "name": "N", "first_seen": None},
+        }
+        t4 = copy.deepcopy(t3)
+        t4["seq"] = 4
+        t4["ts"] = "2026-12-10T22:03:00+06:00"
+        t4["received_at"] = t4["ts"]
+
+        task_u2 = asyncio.create_task(sm.handle_event(u2))
+        await asyncio.sleep(0.05)
+        # Concurrent duplicate and mismatch arriving MID-COMPILE of seq=2
+        u2_dup = copy.deepcopy(u2)
+        u2_dup["received_at"] = "2026-12-10T22:01:05+06:00"
+        task_u2_dup = asyncio.create_task(sm.handle_event(u2_dup))
+
+        u2_bad = copy.deepcopy(u2)
+        u2_bad["rules"]["version"] = "R-DIFF"
+        with pytest.raises(ValidationError) as e_mm:
+            await sm.handle_event(u2_bad)
+        assert e_mm.value.code == "PAYLOAD_MISMATCH"
+
+        # Buffer seq=4 while seq=2 is still compiling
+        task_t4 = asyncio.create_task(sm.handle_event(t4))
+        assert (await task_u2) == (200, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+        assert (await task_u2_dup) == (200, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+
+        # Now wait 60ms after seq=2 compile finished (total ~0.41s > gap_timeout_ms=200ms, yet < 200ms since seq=2 finished)
+        await asyncio.sleep(0.06)
+        st3, b3 = await sm.handle_event(t3)
+        assert st3 == 200 and b3["balance_after"] == 49500
+        st4, b4 = await task_t4
+        assert st4 == 200 and b4["balance_after"] == 49000
+
+    asyncio.run(run())
+
+
+def test_forensic_validation_and_sanitization_and_head_health() -> None:
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.validate import sanitize_event
+
+    client = TestClient(app)
+    assert client.head("/health").status_code == 200
+
+    def lookup(sid: str) -> Optional[dict[str, Any]]:
+        if sid == "S-VAL":
+            return {"owners": {"A-1": "C-1"}, "next_seq": 2, "known_seqs": {1}, "given_up": set(), "end_seq": 5}
+        return None
+
+    # received_at < ts -> INVALID_FIELD
+    ev = {
+        "session_id": "S-VAL", "seq": 2, "type": "LOGIN",
+        "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:04:59+06:00",
+        "customer": _cust(), "device_id": "D-1", "geo": "Dhaka", "success": True,
+    }
+    with pytest.raises(ValidationError) as e:
+        validate_event(ev, lookup)
+    assert e.value.code == "INVALID_FIELD"
+
+    # Account owner mismatch -> INVALID_FIELD
+    tr_owner = {
+        "session_id": "S-VAL", "seq": 2, "type": "TRANSFER",
+        "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:05:00+06:00",
+        "customer": _cust("C-WRONG"), "account_id": "A-1", "amount": 100, "rail": "NPSB",
+        "device_id": "D-1", "geo": "Dhaka",
+        "counterparty": {"account_id": "X-1", "bank": "B", "name": "N", "first_seen": None},
+        "extra_field": "evil",
+    }
+    with pytest.raises(ValidationError) as e2:
+        validate_event(tr_owner, lookup)
+    assert e2.value.code == "INVALID_FIELD"
+
+    # Malformed ruleset in RULES_UPDATE -> MISSING_FIELD / INVALID_FIELD
+    bad_ru = {
+        "session_id": "S-VAL", "seq": 2, "type": "RULES_UPDATE",
+        "ts": "2026-12-10T22:05:00+06:00", "received_at": "2026-12-10T22:05:00+06:00",
+        "rules": {"version": "R-2", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": [{"id": "X"}]},
+    }
+    with pytest.raises(ValidationError) as e3:
+        validate_event(bad_ru, lookup)
+    assert e3.value.code == "MISSING_FIELD"
+
+    # Event after SESSION_END -> INVALID_FIELD
+    after_end = copy.deepcopy(ev)
+    after_end["received_at"] = after_end["ts"]
+    after_end["seq"] = 6
+    with pytest.raises(ValidationError) as e4:
+        validate_event(after_end, lookup)
+    assert e4.value.code == "INVALID_FIELD"
+
+    # Sanitization strips undocumented extra_field
+    tr_owner["customer"]["id"] = "C-1"
+    cleaned = sanitize_event(tr_owner)
+    assert "extra_field" not in cleaned
+
+
+def test_offline_deterministic_corpus_coverage() -> None:
+    import json
+    from pathlib import Path
+    from app.compiler import normalise_compiled_rule
+    from app.fallback_parser import compile_rule_deterministic
+    from tools.eval_corpus import eval_sig
+
+    items = json.loads((Path(__file__).resolve().parent / "corpus.json").read_text(encoding="utf-8"))
+    passed = 0
+    for i, it in enumerate(items, 1):
+        fb = compile_rule_deterministic({"id": f"OFF-{i}", "priority": 1, "enabled": True, "text": it["text"]})
+        if fb is not None:
+            norm = normalise_compiled_rule(fb, {"id": f"OFF-{i}", "priority": 1, "enabled": True})
+            if eval_sig(norm) == eval_sig(it["expected"]):
+                passed += 1
+    assert passed >= 37, f"Expected >=37/39 offline deterministic matches, got {passed}/{len(items)}"

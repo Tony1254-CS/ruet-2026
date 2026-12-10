@@ -4,7 +4,9 @@ import asyncio
 import json
 import logging
 import os
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
@@ -22,7 +24,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nightwatch")
 
-compiler = RuleCompiler()
+_DEFAULT_CACHE = Path(os.getenv("RULE_CACHE_PATH", str(Path(tempfile.gettempdir()) / "nightwatch_rule_cache.json")))
+compiler = RuleCompiler(cache_path=_DEFAULT_CACHE)
 session_manager = SessionManager(compile_fn=compiler.compile_ruleset)
 
 
@@ -50,7 +53,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Night Watch", version="1.0.0", lifespan=lifespan)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health() -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok"})
 
@@ -71,7 +74,7 @@ async def decide(request: Request) -> JSONResponse:
         return JSONResponse(status_code=400, content={"error": "MALFORMED_JSON"})
 
     try:
-        validate_event(payload, session_manager.get_session_accounts)
+        validate_event(payload, session_manager.get_session_validation_info)
         status, body = await session_manager.handle_event(payload)
         return JSONResponse(status_code=status, content=body)
     except ValidationError as exc:

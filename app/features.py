@@ -444,7 +444,7 @@ def compute_builtin(
         return parse_ts_dt(event["ts"]).hour
 
     if name == "txn.geo_is_home":
-        if not is_money_out:
+        if etype not in ("TRANSFER", "MFS_CASHOUT"):
             return None
         geo = event.get("geo")
         if geo is None:

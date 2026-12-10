@@ -9,7 +9,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from app.engine import ACK_BODY, apply_analyst_verdict, process_money_event
 from app.features import parse_ts_epoch
-from app.validate import MONEY_TYPES, ValidationError
+from app.validate import MONEY_TYPES, ValidationError, sanitize_event
 
 logger = logging.getLogger("nightwatch.session")
 
@@ -35,9 +35,11 @@ class Session:
     hold_capacity_per_hour: int
     gap_timeout_ms: int
     accounts: set[str]
+    account_owners: dict[str, str]
     avail: dict[str, int]
     default_outcome: dict[str, str]
     rules: Optional[list[dict[str, Any]]] = None
+    end_seq: Optional[int] = None
     frozen: set[str] = field(default_factory=set)
     next_seq: int = 1
     responses: dict[int, tuple[int, dict[str, Any], str]] = field(default_factory=dict)
@@ -65,10 +67,23 @@ class SessionManager:
         sess = self.sessions.get(session_id)
         return sess.accounts if sess is not None else None
 
+    def get_session_validation_info(self, session_id: str) -> Optional[dict[str, Any]]:
+        sess = self.sessions.get(session_id)
+        if sess is None:
+            return None
+        return {
+            "owners": sess.account_owners,
+            "next_seq": sess.next_seq,
+            "known_seqs": set(sess.responses.keys()) | set(sess.pending.keys()),
+            "given_up": sess.given_up,
+            "end_seq": sess.end_seq,
+        }
+
     def _create_session(self, payload: dict[str, Any]) -> Session:
         cfg = payload["config"]
         accounts_list = cfg["accounts"]
         avail = {acc["account_id"]: acc["balance"] for acc in accounts_list}
+        account_owners = {acc["account_id"]: acc["customer_id"] for acc in accounts_list}
         accounts = set(avail.keys())
         default_outcome = cfg["rules"]["default"]
         sess = Session(
@@ -76,6 +91,7 @@ class SessionManager:
             hold_capacity_per_hour=cfg["hold_capacity_per_hour"],
             gap_timeout_ms=cfg["gap_timeout_ms"],
             accounts=accounts,
+            account_owners=account_owners,
             avail=avail,
             default_outcome=default_outcome,
         )
@@ -155,12 +171,22 @@ class SessionManager:
         try:
             while sess.next_seq in sess.pending:
                 self._cancel_gap_timer(sess)
-                item = sess.pending.pop(sess.next_seq)
+                item = sess.pending[sess.next_seq]
+                t_before = time.monotonic()
                 try:
                     status, body = await self._process_one(sess, item)
                 except Exception as exc:
                     logger.exception("Unhandled error processing seq=%d in %s: %s", item.seq, sess.session_id, exc)
                     status, body = 500, {"error": "INTERNAL_ERROR"}
+                if item.payload["type"] in ("SESSION_START", "RULES_UPDATE"):
+                    compile_dt = time.monotonic() - t_before
+                    if compile_dt > 0:
+                        for p in sess.pending.values():
+                            if p.seq != item.seq:
+                                p.arrived_at += compile_dt
+                if item.payload["type"] == "SESSION_END":
+                    sess.end_seq = item.seq
+                sess.pending.pop(item.seq, None)
                 sess.responses[item.seq] = (status, body, item.fp)
                 sess.next_seq += 1
                 if not item.future.done():
@@ -192,30 +218,31 @@ class SessionManager:
         if seq in sess.pending:
             pend = sess.pending[seq]
             if pend.fp == fp:
-                return await asyncio.wait_for(asyncio.shield(pend.future), timeout=7.5)
+                return await asyncio.wait_for(asyncio.shield(pend.future), timeout=6.8)
             raise ValidationError(409, "PAYLOAD_MISMATCH")
 
         if seq in sess.given_up or seq < sess.next_seq:
             raise ValidationError(409, "STALE_SEQ")
 
+        clean_payload = sanitize_event(payload)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
         compile_task: Optional[asyncio.Task[Optional[list[dict[str, Any]]]]] = None
         if etype == "SESSION_START":
-            compile_task = asyncio.create_task(self.compile_fn(payload["config"]["rules"]))
+            compile_task = asyncio.create_task(self.compile_fn(clean_payload["config"]["rules"]))
         elif etype == "RULES_UPDATE":
-            compile_task = asyncio.create_task(self.compile_fn(payload["rules"]))
+            compile_task = asyncio.create_task(self.compile_fn(clean_payload["rules"]))
 
         sess.pending[seq] = PendingEvent(
             seq=seq,
             fp=fp,
-            payload=payload,
+            payload=clean_payload,
             future=fut,
             compile_task=compile_task,
         )
 
         asyncio.create_task(self._drain(sess))
-        return await asyncio.wait_for(asyncio.shield(fut), timeout=7.5)
+        return await asyncio.wait_for(asyncio.shield(fut), timeout=6.8)
 
     def cleanup_idle(self, max_idle_seconds: float = 6 * 3600) -> int:
         now = time.monotonic()

@@ -5,6 +5,7 @@ import difflib
 import json
 import logging
 import os
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -89,7 +90,7 @@ def _is_allowed_fact(fact: str) -> bool:
 
 
 def _normalise_condition(cond: Any, depth: int = 0) -> dict[str, Any]:
-    if depth > 6 or not isinstance(cond, dict):
+    if depth > 12 or not isinstance(cond, dict):
         raise ValueError("Invalid condition node")
 
     if "all" in cond:
@@ -123,8 +124,8 @@ def _normalise_condition(cond: Any, depth: int = 0) -> dict[str, Any]:
 
     val = cond.get("value")
     if op in ("gt", "gte", "lt", "lte"):
-        if type(val) is not int:
-            raise ValueError(f"Numeric op {op} requires integer value, got {val!r}")
+        if val is None or isinstance(val, (dict, list)):
+            raise ValueError(f"Numeric op {op} requires scalar value, got {val!r}")
     elif op in ("in", "not_in"):
         if not isinstance(val, list):
             raise ValueError(f"List op {op} requires list value")
@@ -228,11 +229,42 @@ def _with_meta(base: dict[str, Any], rule_meta: dict[str, Any]) -> dict[str, Any
 
 
 class RuleCompiler:
-    def __init__(self, llm: Optional[LLMClient] = None) -> None:
+    def __init__(self, llm: Optional[LLMClient] = None, cache_path: Optional[Path] = None) -> None:
         self.llm = llm or LLMClient()
         self.cache: dict[str, dict[str, Any]] = {}
         self.inflight: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.last_batch_stats: list[tuple[str, int, int]] = []
+        self.cache_path = cache_path
+        if self.cache_path is not None:
+            self._load_disk_cache()
+
+    def _load_disk_cache(self) -> None:
+        if self.cache_path is None or not self.cache_path.exists():
+            return
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(k, str) and isinstance(v, dict):
+                        self.cache[k] = v
+                logger.info("Loaded %d cached rules from %s", len(self.cache), self.cache_path)
+        except Exception as exc:
+            logger.warning("Failed loading disk rule cache: %s", exc)
+
+    def _save_disk_cache(self) -> None:
+        if self.cache_path is None:
+            return
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.cache, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.cache_path)
+        except Exception as exc:
+            logger.warning("Failed saving disk rule cache: %s", exc)
+
+    def _cache_store(self, text: str, compiled: dict[str, Any]) -> None:
+        self.cache[text] = compiled
+        self._save_disk_cache()
 
     async def _call_batch_llm(
         self,
@@ -268,8 +300,11 @@ class RuleCompiler:
             if not isinstance(item, dict):
                 continue
             rid = item.get("id")
-            if rid not in meta_by_id and len(rules) == 1 and idx == 0:
-                rid = rules[0]["id"]
+            if rid not in meta_by_id:
+                if len(raw_list) == len(rules) and idx < len(rules):
+                    rid = rules[idx]["id"]
+                elif len(rules) == 1 and idx == 0:
+                    rid = rules[0]["id"]
             if rid in meta_by_id:
                 try:
                     by_id[rid] = normalise_compiled_rule(item, meta_by_id[rid])
@@ -309,7 +344,7 @@ class RuleCompiler:
     ) -> dict[str, Any]:
         if votes <= 1:
             compiled = await self._single_compile_attempt(rule_meta, deadline, preferred_pair_idx=0)
-            self.cache[rule_meta["text"]] = compiled
+            self._cache_store(rule_meta["text"], compiled)
             return compiled
 
         r1, r2 = await asyncio.gather(
@@ -321,11 +356,11 @@ class RuleCompiler:
         if not valid:
             raise RuntimeError(f"Both parallel compile calls failed: {r1}, {r2}")
         if len(valid) == 1:
-            self.cache[rule_meta["text"]] = valid[0]
+            self._cache_store(rule_meta["text"], valid[0])
             return valid[0]
 
         if semantic_signature(valid[0]) == semantic_signature(valid[1]):
-            self.cache[rule_meta["text"]] = valid[0]
+            self._cache_store(rule_meta["text"], valid[0])
             return valid[0]
 
         if deadline - time.monotonic() > 1.2:
@@ -337,7 +372,7 @@ class RuleCompiler:
         sigs = [semantic_signature(v) for v in valid]
         best_sig, _ = Counter(sigs).most_common(1)[0]
         chosen = next(v for v, s in zip(valid, sigs) if s == best_sig)
-        self.cache[rule_meta["text"]] = chosen
+        self._cache_store(rule_meta["text"], chosen)
         return chosen
 
     async def compile_rule_text(self, rule_meta: dict[str, Any], deadline: float) -> dict[str, Any]:
@@ -373,7 +408,7 @@ class RuleCompiler:
         if not rules:
             return []
 
-        deadline = time.monotonic() + 7.0
+        deadline = time.monotonic() + 5.8
         results_by_idx: dict[int, dict[str, Any]] = {}
         wait_inflight: list[tuple[int, dict[str, Any], asyncio.Future[dict[str, Any]]]] = []
         to_batch: list[tuple[int, dict[str, Any]]] = []
@@ -436,7 +471,7 @@ class RuleCompiler:
                 for idx, r in to_batch:
                     comp = batch_compiled.get(r["id"])
                     if comp is not None:
-                        self.cache[r["text"]] = comp
+                        self._cache_store(r["text"], comp)
                         results_by_idx[idx] = _with_meta(comp, r)
                         fut = seen_texts_in_batch[r["text"]]
                         if not fut.done():

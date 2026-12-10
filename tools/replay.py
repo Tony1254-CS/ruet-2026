@@ -56,6 +56,7 @@ def diff_response(seq: int, expected_status: int, expected_body: dict[str, Any],
 async def replay(base_url: str, night_path: Path) -> int:
     data = json.loads(night_path.read_text(encoding="utf-8"))
     deliveries = data["deliveries"]
+    waves = data.get("waves", [])
     base = base_url.rstrip("/")
 
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -75,6 +76,12 @@ async def replay(base_url: str, night_path: Path) -> int:
                 while j < len(deliveries) and deliveries[j].get("wave") == "ooo" and deliveries[j].get("block") == blk:
                     group.append(deliveries[j])
                     j += 1
+
+                if blk < len(waves) and "order" in waves[blk]:
+                    by_seq = {item["event"]["seq"]: item for item in group}
+                    ordered_group = [by_seq[s] for s in waves[blk]["order"] if s in by_seq]
+                    if len(ordered_group) == len(group):
+                        group = ordered_group
 
                 async def send_one(item: dict[str, Any], delay_s: float) -> tuple[dict[str, Any], httpx.Response]:
                     if delay_s > 0:

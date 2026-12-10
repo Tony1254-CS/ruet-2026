@@ -70,6 +70,7 @@ DISAMBIGUATE:
 - Card count: 5m->f.card_cnt_5m, 10m->f.card_count_10m, 15m->f.card_txn_15m, 30m->f.card_30m, <=100 in 10m->f.small_card_10m.
 - Device >=10000 outgoing (transfer/MFS) in 60m -> f.dev_big_60m.
 - Built-ins have NO "event." prefix: txn.amount_pct_of_monthly_avg, counterparty.mins_since_beneficiary_add, counterparty.confirmed_fraud, counterparty.is_new, counterparty.first_seen_days, account.balance, txn.hour, txn.geo_is_home.
+- "payee they have paid before" / "existing payee" -> counterparty.is_new eq false; "outside their usual/home city or district" -> txn.geo_is_home eq false.
 - Distinct sender accounts (account_id) transferring to same payee (counterparty.account_id): 15m incl current -> f.senders_15m; 30m incl current -> f.cp_senders_30m; 60m incl current -> f.senders_to_cp_60m; 60m earlier-only (excl current) -> f.payers_60m.
 - Unlisted feature/score/window -> x.undefined.
 
